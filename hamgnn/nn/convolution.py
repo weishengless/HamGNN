@@ -141,6 +141,11 @@ class ConvBlockE3(nn.Module):
             edge_embedding
         )
 
+        # A radial embedding alone need not zero the complete tensor product.
+        # Apply the optional per-edge envelope before the neighbor reduction.
+        if "hamgnn_message_envelope" in data:
+            messages = messages * data["hamgnn_message_envelope"][:, None]
+
         # Aggregate messages
         # Note: Use num_nodes instead of receiver.max().item()+1 to avoid
         # GPU-CPU synchronization overhead from .item() calls

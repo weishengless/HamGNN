@@ -1,0 +1,253 @@
+"""CPU regressions for external graphs, periodic output rows and collinear spin."""
+from copy import deepcopy
+from types import SimpleNamespace
+
+import pytest
+import torch
+from torch_geometric.data import Data
+
+from hamgnn.models.continuous_collinear import (
+    _exchange, _quintic, collinear_blocks, continuous_collinear,
+    prepare_graphs, smooth_moment,
+)
+
+
+def sample(distance=3.0):
+    return Data(
+        z=torch.tensor([6, 8, 1]),
+        pos=torch.tensor([[0., 0., 0.], [1., 0., 0.], [0., distance, 0.]]),
+        node_counts=torch.tensor([3]),
+        batch=torch.zeros(3, dtype=torch.long),
+        edge_index=torch.tensor([[0, 1, 0, 2, 0, 1], [1, 0, 2, 0, 1, 0]]),
+        inv_edge_idx=torch.tensor([1, 0, 3, 2, 5, 4]),
+        cell_shift=torch.tensor([[0, 0, 0]] * 4 + [[-1, 0, 0], [1, 0, 0]]),
+        nbr_shift=torch.tensor([[0., 0., 0.]] * 4 + [[-3., 0., 0.], [3., 0., 0.]]),
+    )
+
+
+def graphs(data, rows, **kwargs):
+    return prepare_graphs(data, torch.tensor(rows), torch.full((3,), 1.5), 4., 1., **kwargs)
+
+
+def test_saturated_odd_response_and_two_flat_derivatives():
+    m = torch.tensor([-2., -1., -.5, -.1, 0., .1, .5, 1., 2.], dtype=torch.double,
+                     requires_grad=True)
+    a = smooth_moment(m, 1.)
+    torch.testing.assert_close(a, -smooth_moment(-m, 1.))
+    torch.testing.assert_close(a[[0, 1, 2, 4, 6, 7, 8]],
+                               m.new_tensor([-1., -1., -.5, 0., .5, 1., 1.]))
+    first, = torch.autograd.grad(a.sum(), m, create_graph=True)
+    second, = torch.autograd.grad(first.sum(), m)
+    mask = (m.abs() >= 1) | (m == 0)
+    assert (first[mask] == 0).all() and (second[mask] == 0).all()
+    assert (first[~mask] > 0).all()
+    assert torch.autograd.gradcheck(_quintic, m)
+    with pytest.raises(ValueError):
+        smooth_moment(m, 0.)
+
+
+def test_select_images_in_output_order_and_preserve_input():
+    data = sample()
+    before = data.clone()
+    g = graphs(data, [5, 0, 4, 1])
+    assert g.output.inv_edge_idx.tolist() == [2, 3, 0, 1]
+    assert g.output.cell_shift[:, 0].tolist() == [1, 0, -1, 0]
+    assert g.environment.hamgnn_message_envelope.tolist() == [1.] * 6
+    assert "hamgnn_message_envelope" not in data
+    for k, v in before.items():
+        assert torch.equal(data[k], v)
+    with pytest.raises(ValueError, match="reverse edges"):
+        data.cell_shift[5, 0] = 2
+        graphs(data, [1, 0])
+
+
+@pytest.mark.parametrize("bad", [[0], [0, 1, 1], [-1, 4], [0, 6]])
+def test_reject_broken_output_mapping(bad):
+    with pytest.raises(ValueError):
+        graphs(sample(), bad)
+
+
+def test_different_pair_and_environment_limits():
+    data = sample(3.5)
+    result = graphs(data, [0, 1, 4, 5])
+    assert result.environment.hamgnn_message_envelope.tolist() == [1., 1., .5, .5, 1., 1.]
+    with pytest.raises(ValueError, match="single_graph"):
+        graphs(data, [0, 1], single_graph=True)
+    data = sample(2.5)
+    shared = graphs(data, list(range(6)), single_graph=True)
+    torch.testing.assert_close(shared.envelope, shared.environment.hamgnn_message_envelope)
+    assert shared.envelope[2] == .5
+    data = sample(3.)
+    pair = graphs(data, list(range(6)))
+    assert pair.envelope[2] == 0 and pair.environment.hamgnn_message_envelope[2] == 1
+
+
+def test_exchange_groups_incoming_images_separately():
+    data = sample()
+    moment = torch.tensor([.4, -.5, .75])
+    j = torch.arange(12.).reshape(6, 2)
+    local = torch.arange(6.).reshape(3, 2)
+    onsite, offsite = _exchange(data, moment, local, j)
+    # Independent loop over the reference head's source/destination convention.
+    src, dst = data.edge_index
+    for i in range(3):
+        expected = local[i] * moment[i]
+        for k in range(6):
+            if src[k] == i:
+                expected += j[k] * moment[dst[k]]
+            if dst[k] == i and not data.cell_shift[k].any():
+                expected += j[k] * moment[src[k]]
+        torch.testing.assert_close(onsite[i], expected)
+    for e in range(6):
+        a, b = src[e], dst[e]
+        expected = local[a] * moment[a]
+        if not data.cell_shift[e].any():
+            expected += local[b] * moment[b]
+        for k in range(6):
+            if src[k] == a:
+                expected += j[k] * moment[dst[k]]
+            if dst[k] == b and torch.equal(data.cell_shift[k], data.cell_shift[e]):
+                expected += j[k] * moment[src[k]]
+        torch.testing.assert_close(offsite[e], expected)
+
+
+def scalar_head():
+    # Constant nonzero offsite term exposes a missing final gate.
+    def one(x):
+        return x * 0 + 1
+    return SimpleNamespace(
+        collinear_spin=True, spin_constrained=True, soc_switch=False, ham_only=True,
+        calculate_band_energy=False, add_H0=False, zero_point_shift=False,
+        add_quartic=False, use_learned_weight=True, nao_max=1,
+        validate_elements_in_basis_def=lambda g: None,
+        hamiltonian_irreps_dimensions=torch.tensor([1]),
+        merge_tensor_components=lambda blocks: blocks[0],
+        reorder_matrix=lambda x: x, symmetrize_onsite_hamiltonian=lambda x: x,
+        symmetrize_offsite_hamiltonian=lambda x, inv: .5 * (x + x[inv]),
+        apply_orbital_masks_to_hamiltonians=lambda x, y, g: (x, y),
+        onsite_hamiltonian_network=one, offsite_hamiltonian_network=one,
+        onsite_weight_network=one, offsite_weight_network=one,
+        onsite_J_network=one, offsite_J_network=lambda x: x,
+        construct_j_coupling_matrix=lambda t: t,
+    )
+
+
+def test_removing_zero_pair_leaves_onsites_and_other_bonds_unchanged():
+    data = sample()
+    all_edges = graphs(data, list(range(6)))
+    fewer = graphs(data, [0, 1, 4, 5])
+    m = torch.tensor([.25, -.4, .9], requires_grad=True)
+    features = {"node_attr": torch.ones(3, 1),
+                "edge_attr": torch.arange(6.).reshape(6, 1).requires_grad_()}
+    h = scalar_head()
+    x = collinear_blocks(h, all_edges, features, m)
+    y = collinear_blocks(h, fewer, features, m)
+    torch.testing.assert_close(x[[0, 1, 2, 3, 4, 7, 8]], y)
+    assert torch.count_nonzero(x[5:7]) == 0
+    torch.testing.assert_close(x[3:], x[3:][data.inv_edge_idx])
+    torch.testing.assert_close(collinear_blocks(h, all_edges, features, -m), x.flip(1))
+    x[:, 0].sum().backward()
+    assert torch.isfinite(m.grad).all() and m.grad.abs().sum() > 0
+    assert torch.count_nonzero(features["edge_attr"].grad[2:4]) == 0
+    h.soc_switch = True
+    with pytest.raises(ValueError):
+        collinear_blocks(h, all_edges, features, m)
+
+
+def test_real_convolutions_drop_environment_edge_at_cutoff():
+    from easydict import EasyDict
+    from hamgnn.config.config_parsing import config_default_representation_nets
+    from hamgnn.models.hamgnn_conv import HamGNNConvE3
+
+    torch.manual_seed(19)
+    config = EasyDict(deepcopy(config_default_representation_nets))
+    config.HamGNN_pre.update(dict(cutoff=4., num_types=10, num_layers=2, num_radial=5,
+                                  radial_MLP=[8], irreps_node_features="4x0e+2x1o+2x2e",
+                                  irreps_edge_sh="0e+1o+2e", legacy_edge_update=False))
+    model = HamGNNConvE3(config)
+    data = sample(4.)
+    data.pos.requires_grad_(True)
+    both = graphs(data, [0, 1, 4, 5])
+    fewer = graphs(both.output, [0, 1, 2, 3])
+    assert both.environment.hamgnn_message_envelope[2] == 0
+    a = model(both.environment)
+    b = model(fewer.environment)
+    torch.testing.assert_close(a["node_attr"], b["node_attr"])
+    torch.testing.assert_close(a["edge_attr"][both.rows], b["edge_attr"])
+    a["node_attr"].square().sum().backward()
+    assert torch.isfinite(data.pos.grad).all()
+    assert "node_features" not in data
+
+
+def test_native_head_parity_inside_plateau_and_spin_reversal():
+    from e3nn import o3
+    from hamgnn.config.config_parsing import config_default_representation_nets
+    from hamgnn.models.hamgnn_output import HamGNNPlusPlusOut
+
+    torch.manual_seed(37)
+    data = sample(2.)
+    both = graphs(data, list(range(6)))
+    channels = o3.Irreps(config_default_representation_nets["HamGNN_pre"]["irreps_node_features"])
+    head = HamGNNPlusPlusOut(channels, channels, nao_max=14, ham_only=True, soc_switch=False,
+                             spin_constrained=True, collinear_spin=True, calculate_sparsity=False)
+    features = {"node_attr": torch.randn(3, channels.dim),
+                "edge_attr": torch.randn(6, channels.dim)}
+    spins = torch.tensor([1., -1., 0.])
+
+    # The stock training head needs target placeholders. The new interface
+    # above runs on the geometry alone.
+    stock = data.clone()
+    stock.Hon, stock.Hoff = torch.zeros(3, 2, 196), torch.zeros(6, 2, 196)
+    stock.Son, stock.Soff = torch.zeros(3, 196), torch.zeros(6, 196)
+    stock.spin_length = spins.abs()
+    stock.spin_vec = torch.zeros(3, 3)
+    stock.spin_vec[:, 2] = spins
+    raw = head(stock, features)["hamiltonian"].reshape(-1, 2, 14, 14)
+    rev = torch.cat([torch.arange(3), 3 + data.inv_edge_idx])
+    expected = .5 * (raw + raw[rev].transpose(-1, -2))
+
+    class Frozen:
+        build_internal_graph = False
+        cutoff = 4.
+
+        def __call__(self, graph):
+            return features
+
+    result = continuous_collinear(Frozen(), head, both, spins, saturation=1.)
+    torch.testing.assert_close(result, expected.flatten(2))
+    reversed_spin = continuous_collinear(Frozen(), head, both, -spins, saturation=1.)
+    torch.testing.assert_close(result, reversed_spin.flip(1))
+    empty = prepare_graphs(data, torch.empty(0, dtype=torch.long), torch.full((3,), .25), 4., .5)
+    isolated = continuous_collinear(Frozen(), head, empty, spins, saturation=1.)
+    assert isolated.shape == (3, 2, 196)
+    result.square().mean().backward()
+    grads = [p.grad for p in head.parameters() if p.grad is not None]
+    assert grads and all(torch.isfinite(g).all() for g in grads)
+
+
+def test_invalid_inputs_and_mismatched_radii():
+    data = sample()
+    with pytest.raises(ValueError, match="cutoffs"):
+        continuous_collinear(SimpleNamespace(cutoff=5.), scalar_head(),
+                             graphs(data, [0, 1]), torch.ones(3), 1.)
+    with pytest.raises(ValueError, match="finite"):
+        smooth_moment(torch.tensor([float("nan")]), 1.)
+    with pytest.raises(ValueError, match="structure"):
+        graphs(Data(**{**data.to_dict(), "node_counts": torch.tensor([2, 1])}), [0, 1])
+    with pytest.raises(ValueError, match="support"):
+        prepare_graphs(data, torch.tensor([0, 1]), torch.ones(3) * 3, 4., 1.)
+    data.cell_shift = data.cell_shift.float()
+    data.cell_shift[[4, 5], 0] *= .5
+    with pytest.raises(ValueError, match="integer"):
+        graphs(data, [0, 1])
+
+
+def test_no_output_edges_still_has_onsite_exchange():
+    rows = torch.empty(0, dtype=torch.long)
+    graph = prepare_graphs(sample(), rows, torch.full((3,), .25), 4., .5)
+    features = {"node_attr": torch.ones(3, 1), "edge_attr": torch.ones(6, 1)}
+    m = torch.tensor([-.5, 0., .5])
+    h = collinear_blocks(scalar_head(), graph, features, m)
+    assert h.shape == (3, 2, 1)
+    torch.testing.assert_close(h[:, 0, 0], 1 + m)
+    torch.testing.assert_close(h[:, 1, 0], 1 - m)
