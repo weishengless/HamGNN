@@ -18,13 +18,14 @@ PATTERN_TOTAL_ENERGY = re.compile(
     re.IGNORECASE,
 )
 PATTERN_MD = re.compile(r"MD= 1  SCF=(\W*)(\d+)")
+NUMBER = r"[+-]?(?:\d+\.?\d*|\.\d+)(?:[Ee][+-]?\d+)?"
 PATTERN_LATT = re.compile(
-    r"<Atoms.UnitVectors.+?\s+(\-?\d+\.?\d+)\s+(\-?\d+\.?\d+)\s+(\-?\d+\.?\d+)\s+(\-?\d+\.?\d+)\s+(\-?\d+\.?\d+)\s+(\-?\d+\.?\d+)\s+(\-?\d+\.?\d+)\s+(\-?\d+\.?\d+)\s+(\-?\d+\.?\d+)\s+Atoms.UnitVectors>",
-    re.DOTALL,
+    r"^[ \t]*<Atoms\.UnitVectors\b[^\n]*" + rf"\s+({NUMBER})" * 9 + r"\s+Atoms\.UnitVectors>",
+    re.I | re.M,
 )
-PATTERN_UNIT_DECLARATION = r"^\s*{key}\s+(\S+)(?:\s+#.*)?$"
+PATTERN_UNIT_DECLARATION = r"^[ \t]*{key}[ \t]+([^\s#]+)[ \t]*(?:#.*)?\r?$"
 PATTERN_COOR = re.compile(
-    r"\s+\d+\s+(\w+)\s+(\-?\d+\.?\d+)\s+(\-?\d+\.?\d+)\s+(\-?\d+\.?\d+)\s+\-?\d+\.?\d+\s+\-?\d+\.?\d+"
+    r"^[ \t]*(\d+)[ \t]+(\w+)" + rf"[ \t]+({NUMBER})" * 5 + r"(?=\s|$)", re.MULTILINE
 )
 PATTERN_MULLIKEN_HEADER = re.compile(r"^\s*Mulliken populations\s*$", re.MULTILINE)
 PATTERN_COL_ATOM_LINE = re.compile(
@@ -172,7 +173,7 @@ def validate_hs_payload(payload, mode):
 
     inv_edge_idx = _as_integer_valued_array(payload["inv_edge_idx"], "inv_edge_idx")
     num_edges = edge_index.shape[1]
-    if len(inv_edge_idx) != num_edges:
+    if inv_edge_idx.shape != (num_edges,):
         raise ConfigError("HS payload inv_edge_idx length must match edge_index column count.")
 
     pos = np.asarray(payload["pos"], dtype=float)
@@ -190,10 +191,13 @@ def validate_hs_payload(payload, mode):
         raise ConfigError("HS payload inv_edge_idx must map each edge to its reverse edge in edge_index.")
 
     nbr_shift = np.asarray(payload["nbr_shift"], dtype=float)
+    cell_shift = _as_integer_valued_array(payload["cell_shift"], "cell_shift")
+    # read_openmx emits plain [] for both shift tables on isolated structures.
+    if mode == "collinear" and num_edges == 0 and nbr_shift.shape == cell_shift.shape == (0,):
+        return
     if nbr_shift.ndim != 2 or nbr_shift.shape != (num_edges, 3):
         raise ConfigError("HS payload nbr_shift must have shape [num_edges, 3].")
 
-    cell_shift = _as_integer_valued_array(payload["cell_shift"], "cell_shift")
     if cell_shift.ndim != 2 or cell_shift.shape != (num_edges, 3):
         raise ConfigError("HS payload cell_shift must have shape [num_edges, 3].")
     if not np.array_equal(cell_shift[inv_edge_idx], -cell_shift):
@@ -246,9 +250,12 @@ def symmetrize_hoff(values, inv_edge_idx, nao_max, sign="+"):
     return arr.reshape(-1, expected)
 
 
-def _parse_dat_text(dat_text: str):
+def _parse_dat_text(dat_text: str, *, initial_spins=False):
     text = dat_text.strip()
-    species_and_coordinates = PATTERN_COOR.findall(text)
+    atom_block = re.search(
+        r"^[ \t]*<Atoms\.SpeciesAndCoordinates\b(.*?)Atoms\.SpeciesAndCoordinates>", text, re.I | re.M | re.S
+    )
+    species_and_coordinates = PATTERN_COOR.findall(atom_block[1] if atom_block else text)
     if not species_and_coordinates:
         raise ConfigError("Could not parse Atoms.SpeciesAndCoordinates from OpenMX .dat text.")
 
@@ -263,7 +270,7 @@ def _parse_dat_text(dat_text: str):
         field_name="Atoms.SpeciesAndCoordinates",
     )
 
-    species = [item[0] for item in species_and_coordinates]
+    species = [item[1] for item in species_and_coordinates]
     try:
         z = np.asarray([Element[symbol].Z for symbol in species], dtype=int)
     except KeyError as exc:
@@ -273,15 +280,26 @@ def _parse_dat_text(dat_text: str):
         ) from exc
 
     cell = np.asarray([float(value) for value in latt_match[0]], dtype=float).reshape(3, 3) * cell_scale
-    coords = (
-        np.asarray([float(value) for item in species_and_coordinates for value in item[1:]], dtype=float).reshape(-1, 3)
-        * coord_scale
-    )
+    coords = np.asarray([item[2:5] for item in species_and_coordinates], dtype=float) * coord_scale
+    if initial_spins:
+        atom_count = re.search(r"^\s*Atoms\.Number\s+(\d+)\b", text, re.I | re.M)
+        if atom_count and int(atom_count[1]) != len(species):
+            raise ConfigError("Parsed .dat coordinates do not match Atoms.Number.")
+        if not atom_block or any(int(row[0]) != i for i, row in enumerate(species_and_coordinates, 1)):
+            raise ConfigError("Independent reference requires ordered .dat atom indices starting at 1.")
+        if not np.isfinite(coords).all() or not np.isfinite(cell).all() or np.linalg.matrix_rank(cell) != 3:
+            raise ConfigError("Independent reference requires finite coordinates and a non-singular lattice.")
+        moments = np.asarray([float(row[5]) - float(row[6]) for row in species_and_coordinates])
+        if not np.isfinite(moments).all():
+            raise ConfigError("Initial spin populations must be finite.")
+        spin_vec = np.zeros((len(species), 3))
+        spin_vec[:, 2] = np.sign(moments)
+        return species, z, coords, cell, np.abs(moments), spin_vec
     return species, z, coords, cell
 
 
 def _unit_scale_from_dat_text(dat_text: str, unit_key: str, field_name: str) -> float:
-    match = re.search(PATTERN_UNIT_DECLARATION.format(key=re.escape(unit_key)), dat_text, re.MULTILINE)
+    match = re.search(PATTERN_UNIT_DECLARATION.format(key=re.escape(unit_key)), dat_text, re.I | re.M)
     if not match:
         raise ConfigError(
             f"Missing {unit_key} declaration in OpenMX .dat text. "
@@ -440,21 +458,180 @@ def _fill_vector_blocks(blocks, basis_pairs, nao_max):
     return filled
 
 
-def build_collinear_graph(dat_text, std_text, hs_payload, species_settings, nao_max, h0_payload=None, spin_length=None, spin_vec=None):
-    validate_hs_payload(hs_payload, mode="collinear")
-    species, z, coords, cell = _parse_dat_text(dat_text)
-    if len(hs_payload["pos"]) != len(species):
+def _reference_orbitals(dat_text, species, species_basis, nao_max):
+    # _fill_blocks uses a boolean mask, so a duplicate or permuted list would
+    # silently lose the ordering of the reader's row-major OpenMX blocks.
+    if nao_max < 1:
+        raise ConfigError("nao_max must be positive.")
+    orbitals = np.zeros((len(species), nao_max), dtype=bool)
+    block = re.search(
+        r"^[ \t]*<Definition\.of\.Atomic\.Species\b(.*?)Definition\.of\.Atomic\.Species>",
+        dat_text, re.I | re.M | re.S,
+    )
+    if block:
+        paos = dict(re.findall(r"^[ \t]*(\w+)[ \t]+(\S+)", block[1], re.M))
+    for i, (symbol, basis) in enumerate(zip(species, species_basis)):
+        indices = _as_integer_valued_array(basis, "basis")
+        if (indices.ndim != 1 or not len(indices) or indices[0] < 0 or indices[-1] >= nao_max
+                or (np.diff(indices) <= 0).any()):
+            raise ConfigError(f"Expected strictly increasing valid basis slots for {symbol}.")
+        if block:
+            shells = paos.get(symbol, "").split("-")[-1]
+            match = re.fullmatch(r"(?:s(\d+))?(?:p(\d+))?(?:d(\d+))?(?:f(\d+))?", shells)
+            if not match or not shells:
+                raise ConfigError(f"Missing or unsupported OpenMX PAO declaration for {symbol}.")
+            # HamGNN places s, p, d and f shells in fixed slots, including gaps.
+            slots = []
+            capacities = (2, 2, 1, 0) if nao_max == 13 else (3, 2, 2, 1)
+            start = 0
+            for count, width, capacity in zip(match.groups("0"), (1, 3, 5, 7), capacities):
+                if int(count) > capacity:
+                    raise ConfigError(f"Unsupported OpenMX PAO shell count for {symbol}.")
+                slots.extend(range(start, start + width * int(count)))
+                start += width * capacity
+            if slots != basis:
+                raise ConfigError(f"Configured basis for {symbol} does not match .dat PAO {shells}.")
+        orbitals[i, indices] = True
+    return orbitals
+
+
+def _check_reference_mapping(payload, geometry, species, z, species_basis, cell):
+    """Check each reader's own mapping, then require identical directed rows."""
+    validate_hs_payload(payload, mode="collinear")
+    if "iHon" in payload or "iHoff" in payload:
+        raise ConfigError("Independent reference requires collinear OpenMX without SOC.")
+    # Native read_openmx omits species and slot metadata. Check it when
+    # provided by callers, in addition to .dat, positions and block sizes.
+    if "z" in payload and not np.array_equal(payload["z"], z):
+        raise ConfigError("HS payload z does not match .dat atom order.")
+    if "species" in payload and not np.array_equal(payload["species"], species):
+        raise ConfigError("HS payload species does not match .dat atom order.")
+    if "basis" in payload and (len(payload["basis"]) != len(species_basis) or any(
+        not np.array_equal(row, expected) for row, expected in zip(payload["basis"], species_basis)
+    )):
+        raise ConfigError("HS payload basis does not match configured orbital order.")
+    if any(payload.get(key, "Hartree") != "Hartree" for key in ("energy_unit", "reference_unit")):
+        raise ConfigError("OpenMX HS payload energies must be in Hartree.")
+    if "cell" in payload and (np.shape(payload["cell"]) != (3, 3)
+                              or not np.allclose(payload["cell"], cell, atol=1e-6, rtol=1e-6)):
+        raise ConfigError("HS payload cell does not match the .dat lattice in Bohr.")
+    if payload is not geometry:
+        for key in ("edge_index", "inv_edge_idx", "cell_shift"):
+            if not np.array_equal(payload[key], geometry[key]):
+                raise ConfigError(f"H0 {key} does not match the Hamiltonian payload.")
+        for key in ("pos", "nbr_shift"):
+            if (np.shape(payload[key]) != np.shape(geometry[key])
+                    or not np.allclose(payload[key], geometry[key], atol=1e-6, rtol=0)):
+                raise ConfigError(f"H0 {key} does not match the Hamiltonian payload.")
+        return
+
+    edges = np.asarray(payload["edge_index"], dtype=int)
+    inverse = np.asarray(payload["inv_edge_idx"], dtype=int)
+    images = np.asarray(payload["cell_shift"], dtype=int).reshape(-1, 3)
+    shifts = np.asarray(payload["nbr_shift"], dtype=float).reshape(-1, 3)
+    if not np.array_equal(inverse[inverse], np.arange(len(inverse))):
+        raise ConfigError("inv_edge_idx must be an involution.")
+    if len(np.unique(np.column_stack((edges.T, images)), axis=0)) != len(inverse):
+        raise ConfigError("Duplicate directed edge and periodic image.")
+    if not np.allclose(shifts, images @ cell, atol=1e-6, rtol=1e-6):
+        raise ConfigError("nbr_shift must equal cell_shift times the lattice in Bohr.")
+    pos = np.asarray(payload["pos"], dtype=float)
+    distances = np.linalg.norm(pos[edges[1]] + shifts - pos[edges[0]], axis=1)
+    if not np.isfinite(distances).all() or (distances == 0).any():
+        raise ConfigError("Off-site edges require finite, nonzero displacement.")
+
+
+def _independent_blocks(payload, species_basis, edge_index, nao_max):
+    if len(payload["Hon"]) == len(payload["Hoff"]) == 1:
+        payload = {**payload, "Hon": 2 * list(payload["Hon"]), "Hoff": 2 * list(payload["Hoff"])}
+    hon, hoff, son, soff = _build_collinear_hamiltonians(payload, species_basis, edge_index, nao_max)
+    for h in (hon, hoff):
+        if not np.allclose(h[:, 0], h[:, 1], atol=1e-8, rtol=1e-7):
+            raise ConfigError("Independent H0 must be shared by both spins.")
+        h[:, 1] = h[:, 0]
+    inv = np.asarray(payload["inv_edge_idx"], dtype=int)
+    for blocks, reverse in ((hon[:, 0], slice(None)), (son, slice(None)), (hoff[:, 0], inv), (soff, inv)):
+        matrix = blocks.reshape(-1, nao_max, nao_max)
+        if (not np.isfinite(matrix).all()
+                or not np.allclose(matrix, matrix[reverse].transpose(0, 2, 1), atol=1e-7, rtol=1e-6)):
+            raise ConfigError("Independent H0 and Sg must be finite and Hermitian across reverse pairs.")
+    return hon, hoff, son, soff
+
+
+def build_collinear_graph(
+    dat_text, std_text, hs_payload, species_settings, nao_max, h0_payload=None, spin_length=None, spin_vec=None,
+    *, independent_reference=False, reference_only=False,
+):
+    """Pack a labelled graph or a geometry-only graph for independent-reference inference."""
+    if not isinstance(independent_reference, bool) or not isinstance(reference_only, bool):
+        raise ConfigError("independent_reference and reference_only must be booleans.")
+    if reference_only and (not independent_reference or hs_payload is not None or std_text is not None):
+        raise ConfigError("reference_only requires independent_reference and no SCF payload or stdout.")
+    if independent_reference:
+        if (not isinstance(h0_payload, dict) or h0_payload is hs_payload
+                or h0_payload.get("h0_independent", True) is not True):
+            raise ConfigError("An independent geometry-only H0 payload is required.")
+        if not reference_only and not isinstance(std_text, str):
+            raise ConfigError("Labelled graphs require SCF stdout. Use reference_only for inference.")
+        if spin_length is not None or spin_vec is not None:
+            raise ConfigError("Independent reference uses only initial .dat spins.")
+        if re.search(r"^\s*scf\.(SpinOrbit\.Coupling\s+on|SpinPolarization\s+nc)\b", dat_text, re.I | re.M):
+            raise ConfigError("Independent reference requires collinear OpenMX without SOC.")
+        species, z, coords, cell, spin_length, spin_vec = _parse_dat_text(dat_text, initial_spins=True)
+        geometry = h0_payload
+    else:
+        species, z, coords, cell = _parse_dat_text(dat_text)
+        geometry = hs_payload
+        validate_hs_payload(geometry, mode="collinear")
+
+    nao_max = int(nao_max)
+    species_basis = _species_basis(species, species_settings)
+    extra = {}
+    if independent_reference:
+        orbitals = _reference_orbitals(dat_text, species, species_basis, nao_max)
+        for payload in ([geometry] if reference_only else [geometry, hs_payload]):
+            _check_reference_mapping(payload, geometry, species, z, species_basis, cell / AU_TO_ANG)
+    if len(geometry["pos"]) != len(species):
         raise ConfigError("HS payload atom count does not match parsed .dat species count.")
-    pos = np.asarray(hs_payload["pos"], dtype=float)
+    pos = np.asarray(geometry["pos"], dtype=float)
     _validate_payload_positions(pos * AU_TO_ANG, coords)
 
-    edge_index = np.asarray(hs_payload["edge_index"], dtype=int)
-    inv_edge_idx = np.asarray(hs_payload["inv_edge_idx"], dtype=int)
-    species_basis = _species_basis(species, species_settings)
-    total_energy = parse_energy(std_text)
-    max_scf = parse_scf_iterations(std_text)
-    hon, hoff, son, soff = _build_collinear_hamiltonians(hs_payload, species_basis, edge_index, int(nao_max))
-    if h0_payload is None:
+    edge_index = np.asarray(geometry["edge_index"], dtype=int)
+    inv_edge_idx = np.asarray(geometry["inv_edge_idx"], dtype=int)
+    if not reference_only:
+        hon, hoff, son, soff = _build_collinear_hamiltonians(hs_payload, species_basis, edge_index, nao_max)
+        if independent_reference and not all(np.isfinite(x).all() for x in (hon, hoff, son, soff)):
+            raise ConfigError("SCF Hamiltonian and overlap blocks must be finite.")
+        extra.update(
+            total_energy=torch.tensor([parse_energy(std_text)], dtype=torch.float32),
+            max_scf=torch.tensor([parse_scf_iterations(std_text)], dtype=torch.long),
+            Hon=torch.tensor(hon, dtype=torch.float32),
+            Hoff=torch.tensor(hoff, dtype=torch.float32),
+            Son=torch.tensor(son, dtype=torch.float32),
+            Soff=torch.tensor(soff, dtype=torch.float32),
+        )
+    if independent_reference:
+        hon0, hoff0, sgon, sgoff = _independent_blocks(h0_payload, species_basis, edge_index, nao_max)
+        # Older native readers can emit zero-filled overlap blocks after a short read.
+        overlaps = {"Sgon": sgon}
+        if not reference_only:
+            overlaps["Son"] = son
+        for name, blocks in overlaps.items():
+            diagonal = blocks.reshape(-1, nao_max, nao_max).diagonal(axis1=1, axis2=2)
+            if (diagonal[orbitals] <= 0).any():
+                raise ConfigError(f"{name} requires a positive diagonal on every valid orbital.")
+        if not reference_only and any(
+            np.array_equal(hon0[:, 0], hon[:, s]) and np.array_equal(hoff0[:, 0], hoff[:, s]) for s in range(2)
+        ):
+            raise ConfigError("H0 duplicates an SCF target spin channel.")
+        extra.update(
+            Sgon=torch.tensor(sgon, dtype=torch.float32),
+            Sgoff=torch.tensor(sgoff, dtype=torch.float32),
+            reference_orbitals=torch.tensor(orbitals, dtype=torch.bool),
+            reference_unit="Hartree",
+            h0_independent=True,
+        )
+    elif h0_payload is None:
         hon0, hoff0 = hon.copy(), hoff.copy()
     else:
         validate_hs_payload(h0_payload, mode="collinear")
@@ -470,22 +647,17 @@ def build_collinear_graph(dat_text, std_text, hs_payload, species_settings, nao_
     return Data(
         z=torch.LongTensor(z),
         cell=torch.tensor(cell[None, :, :] / AU_TO_ANG, dtype=torch.float32),
-        total_energy=torch.tensor([total_energy], dtype=torch.float32),
-        max_scf=torch.tensor([max_scf], dtype=torch.long),
         pos=torch.tensor(pos, dtype=torch.float32),
         node_counts=torch.tensor([len(z)], dtype=torch.long),
         edge_index=torch.tensor(edge_index, dtype=torch.long),
         inv_edge_idx=torch.tensor(inv_edge_idx, dtype=torch.long),
-        nbr_shift=torch.tensor(np.asarray(hs_payload["nbr_shift"], dtype=float), dtype=torch.float32),
-        cell_shift=torch.tensor(np.asarray(hs_payload["cell_shift"], dtype=int), dtype=torch.long),
-        Hon=torch.tensor(hon, dtype=torch.float32),
-        Hoff=torch.tensor(hoff, dtype=torch.float32),
+        nbr_shift=torch.tensor(geometry["nbr_shift"], dtype=torch.float32).reshape(-1, 3),
+        cell_shift=torch.tensor(geometry["cell_shift"], dtype=torch.long).reshape(-1, 3),
         Hon0=torch.tensor(hon0, dtype=torch.float32),
         Hoff0=torch.tensor(hoff0, dtype=torch.float32),
-        Son=torch.tensor(son, dtype=torch.float32),
-        Soff=torch.tensor(soff, dtype=torch.float32),
         spin_length=torch.tensor(spin_length, dtype=torch.float32),
         spin_vec=torch.tensor(spin_vec, dtype=torch.float32),
+        **extra,
     )
 
 
