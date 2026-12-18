@@ -7,6 +7,7 @@ Defines :class:`Model` with optimizers, losses, metrics, and distributed trainin
 """
 
 import os
+from contextlib import nullcontext
 import numpy as np
 import pandas as pd
 import torch
@@ -117,6 +118,22 @@ class Model(pl.LightningModule):
         self.requires_derivatives = self.output_module.derivative
         self.validation_step_outputs = []
         self.test_step_outputs = []
+
+    def on_fit_start(self) -> None:
+        """Fit on the complete training subset before sanity checks or updates."""
+        reference = getattr(self.output_module, "overlap_reference", None)
+        if reference is None:
+            return
+        module = self.trainer.datamodule
+        source = (module.reference_train_data() if hasattr(module, "reference_train_data")
+                  else nullcontext(getattr(module, "train_data", None)))
+        with source as train:
+            # Strategies that restore later must use the saved scalar too.
+            if reference.ready or self.trainer.ckpt_path:
+                return
+            if train is None:
+                raise ValueError("overlap_reference fit requires datamodule.train_data")
+            reference.fit(train, device=self.device)
 
     def on_load_checkpoint(self, checkpoint: Dict[str, Any]) -> None:
         """Preserve top-level epoch counters from pre-1.6 checkpoints."""
@@ -339,6 +356,13 @@ class Model(pl.LightningModule):
         else:
             predictions = self(batch)
         
+        if getattr(self.output_module, "overlap_reference", None) is not None and "Hon" not in batch:
+            arrays = {k: predictions[k].detach().cpu().numpy()
+                      for k in ("hamiltonian", "band_energy") if predictions.get(k) is not None}
+            step_output = {"pred": arrays, "target": None, "processed_values": processed_values}
+            self._collect_test_output(batch, step_output)
+            return step_output
+
         test_loss = self.calculate_loss(batch, predictions, 'test')
         self.log(
             "test/total_loss",
@@ -361,8 +385,13 @@ class Model(pl.LightningModule):
             'target': outputs_target,
             'processed_values': processed_values
         }
-        self.test_step_outputs.append(step_output)
+        self._collect_test_output(batch, step_output)
         return step_output
+
+    def _collect_test_output(self, batch, output):
+        if hasattr(batch, "hamgnn_export_row"):
+            output["row"] = int(batch.hamgnn_export_row.item())
+        self.test_step_outputs.append(output)
 
     def on_test_epoch_start(self) -> None:
         self.test_step_outputs.clear()
@@ -375,10 +404,23 @@ class Model(pl.LightningModule):
             if not self._is_global_zero() or not test_step_outputs:
                 return
 
+            if "row" in test_step_outputs[0]:
+                # Gathered lists are rank-major and may include sampler padding.
+                by_row = {step["row"]: step for step in test_step_outputs}
+                test_step_outputs = [by_row[i] for i in sorted(by_row)]
+
             # Create output directory if it doesn't exist
             log_dir = self.trainer.logger.log_dir
             os.makedirs(log_dir, exist_ok=True)
         
+            if any(step["target"] is None for step in test_step_outputs):
+                if not all(step["target"] is None for step in test_step_outputs):
+                    raise ValueError("cannot mix labelled and geometry-only test batches")
+                for name in test_step_outputs[0]["pred"]:
+                    values = np.concatenate([step["pred"][name] for step in test_step_outputs])
+                    np.save(os.path.join(log_dir, f"prediction_{name}.npy"), values)
+                return
+
             # Save predictions and targets
             self._save_predictions_and_targets(test_step_outputs, log_dir)
         

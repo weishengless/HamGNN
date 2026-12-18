@@ -7,6 +7,9 @@ Provides :class:`LMDBGraphDataset`, graph collation, train/val/test splits, and
 loaders built on PyTorch Geometric :class:`~torch_geometric.data.Data`.
 """
 
+from contextlib import closing, contextmanager
+from copy import copy
+
 import lightning.pytorch as pl
 from torch_geometric.data import Data
 from torch_geometric.loader import DataLoader
@@ -29,6 +32,7 @@ class LMDBGraphDataset(Dataset):
                  transform: Callable = None, preload: int = 0, cache_size: int = 0):
         super(LMDBGraphDataset, self).__init__()
         self.lmdb_path = lmdb_path
+        self._close_after_read = False
         self.transform = transform
         self.preload = preload
         self.cache_size = max(int(cache_size), 0)
@@ -90,12 +94,15 @@ class LMDBGraphDataset(Dataset):
             self.env = lmdb.open(self.lmdb_path, readonly=True, lock=False,
                                  readahead=False, meminit=False)
 
-        # Load from LMDB
-        with self.env.begin() as txn:
-            data_bytes = txn.get(f'graph_{real_idx}'.encode())
-            if data_bytes is None:
-                raise IndexError(f"Index {real_idx} out of bounds for LMDB dataset")
-            data = pickle.loads(data_bytes)
+        try:
+            with self.env.begin() as txn:
+                data_bytes = txn.get(f'graph_{real_idx}'.encode())
+        finally:
+            if self._close_after_read:
+                self.close()
+        if data_bytes is None:
+            raise IndexError(f"Index {real_idx} out of bounds for LMDB dataset")
+        data = pickle.loads(data_bytes)
 
         # Apply transformation
         if self.transform is not None:
@@ -110,10 +117,13 @@ class LMDBGraphDataset(Dataset):
 
         return data
     
-    def __del__(self):
-        # Ensure environment is closed
-        if self.env is not None:
+    def close(self):
+        if getattr(self, "env", None) is not None:
             self.env.close()
+            self.env = None
+
+    def __del__(self):
+        self.close()
 
 class NPZGraphDataset(Dataset):
     """
@@ -227,6 +237,20 @@ class NPZGraphDataset(Dataset):
                 self.runtime_cache.popitem(last=False)
 
         return data
+
+class _IndexedTestGraphs(Dataset):
+    """Mark the original row before Lightning distributes and pads the split."""
+    def __init__(self, graphs):
+        self.graphs = graphs
+
+    def __len__(self):
+        return len(self.graphs)
+
+    def __getitem__(self, index):
+        data = copy(self.graphs[index])
+        data.hamgnn_export_row = index
+        return data
+
 
 class graph_data_module(pl.LightningDataModule):
     """
@@ -493,6 +517,38 @@ class graph_data_module(pl.LightningDataModule):
                 else:
                     self.test_data = Subset(self.dataset, indices=test_indices)
 
+    @contextmanager
+    def reference_train_data(self):
+        """Read the unsampled training split without leaving LMDB open before workers start."""
+        train = self.train_data
+        if hasattr(train, "indices") and hasattr(self.val_data, "indices"):
+            if set(train.indices).intersection(self.val_data.indices):
+                raise ValueError("overlap_reference requires disjoint train and validation indices")
+        if not isinstance(train, LMDBGraphDataset):
+            yield train
+            return
+
+        # LMDB permits one open environment per path per process. With no
+        # workers, validation and training read that same path in this process.
+        for split in (train, self.val_data):
+            split.close()
+            split._close_after_read = self.num_workers == 0
+
+        # Reuse the original indices, transform and preloaded graphs. Keep the
+        # scan's lazy connection and cache separate from the loader datasets.
+        with closing(copy(train)) as view:
+            view._close_after_read = False
+            view.cache_size = 0
+            view.runtime_cache = OrderedDict()
+            yield view
+
+    def teardown(self, stage=None):
+        """Release main-process LMDB readers before another stage opens the same path."""
+        for name in ("train_data", "val_data", "test_data"):
+            split = getattr(self, name, None)
+            if isinstance(split, LMDBGraphDataset):
+                split.close()
+
     def train_dataloader(self):
         loader_kwargs = {
             'batch_size': self.batch_size,
@@ -539,7 +595,15 @@ class graph_data_module(pl.LightningDataModule):
             'persistent_workers': self.persistent_workers if self.num_workers > 0 else False
         })
         
-        return DataLoader(self.test_data, **loader_kwargs)
+        dataset = self.test_data
+        trainer = getattr(self, "trainer", None)
+        output = getattr(getattr(trainer, "lightning_module", None), "output_module", None)
+        if getattr(output, "overlap_reference", None) is not None and trainer.world_size > 1:
+            # H and band arrays have variable lengths. Keep complete structures
+            # together when undoing the distributed sampler's interleaving.
+            dataset = _IndexedTestGraphs(dataset)
+            loader_kwargs["batch_size"] = 1
+        return DataLoader(dataset, **loader_kwargs)
         
     def save_split(self, split_file):
         """

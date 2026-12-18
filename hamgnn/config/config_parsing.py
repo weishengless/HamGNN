@@ -79,6 +79,7 @@ config_default_output_nets['HamGNN_out']['ham_only'] = True
 config_default_output_nets['HamGNN_out']['ham_type'] = 'openmx'
 config_default_output_nets['HamGNN_out']['nao_max'] = 26
 config_default_output_nets['HamGNN_out']['add_H0'] = True
+config_default_output_nets['HamGNN_out']['overlap_reference'] = None
 config_default_output_nets['HamGNN_out']['add_H_nonsoc'] = False
 config_default_output_nets['HamGNN_out']['symmetrize'] = True
 config_default_output_nets['HamGNN_out']['calculate_band_energy'] = False
@@ -219,6 +220,16 @@ def load_config(config_file_path: Optional[str] = None) -> EasyDict:
     except Exception as e:
         raise Exception(f"Unexpected error when reading {config_file_path}: {e}")
     
+    # YAML accepts integer keys, whereas EasyDict requires attribute names.
+    ref = config_copy["output_nets"]["HamGNN_out"].get("overlap_reference")
+    if isinstance(ref, dict):
+        for options, key in ((ref, "basis_overrides"), (ref.get("taper"), "radii")):
+            if isinstance(options, dict) and isinstance(options.get(key), dict):
+                normalized = {str(k): v for k, v in options[key].items()}
+                if len(normalized) != len(options[key]):
+                    raise ValueError(f"duplicate atomic number in {key}")
+                options[key] = normalized
+
     # Convert to EasyDict
     config = EasyDict(config_copy)
     

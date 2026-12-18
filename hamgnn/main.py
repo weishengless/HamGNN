@@ -233,7 +233,14 @@ def build_hamgnn_model(config):
         # Initialize default parameters if not provided
         output_params = initialize_output_parameters(output_params)
         
-        # Create output module for Hamiltonian prediction
+        # Only opt-in runs pass the extra flags to the collinear head.
+        reference_options = {}
+        if getattr(output_params, "overlap_reference", None) is not None:
+            reference_options = dict(
+                overlap_reference=output_params.overlap_reference,
+                export_reciprocal_values=getattr(output_params, "export_reciprocal_values", False),
+                use_learned_weight=getattr(output_params, "use_learned_weight", True),
+            )
         output_module = HamGNNPlusPlusOut(
             irreps_in_node=graph_representation.irreps_node_features, 
             irreps_in_edge=graph_representation.irreps_node_features, 
@@ -255,6 +262,7 @@ def build_hamgnn_model(config):
             add_H_nonsoc=output_params.add_H_nonsoc,
             get_nonzero_mask_tensor=output_params.get_nonzero_mask_tensor, 
             zero_point_shift=output_params.zero_point_shift,
+            **reference_options,
         )
     else:
         print(f'Property type "{property_type}" is not supported!')

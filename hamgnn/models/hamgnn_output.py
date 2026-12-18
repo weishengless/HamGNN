@@ -23,6 +23,8 @@ from torch import nn
 from torch_geometric.nn import global_mean_pool
 from torch_scatter import scatter
 
+from .continuous_collinear import _finalize_collinear
+from .overlap_reference import OverlapReference, reference_basis
 from ..nn.interaction_blocks import ResidualBlock
 from ..nn.tensor_decomposition import E3TensorDecomposition
 from ..physics.Clebsch_Gordan_coefficients import ClebschGordanCoefficients
@@ -83,6 +85,7 @@ class HamGNNPlusPlusOut(nn.Module):
         nonlinearity_type (str): Type of nonlinearity for neural network layers.
         export_reciprocal_values (bool): Whether to export reciprocal space values.
         add_H0 (bool): Whether to add the initial Hamiltonian term H0.
+        overlap_reference (dict, optional): Independent collinear OpenMX H0 + c Sg reference.
         soc_basis (str): Basis for spin-orbit coupling ('so3' or 'su2').
         spin_constrained (bool): Whether to apply spin constraints.
         use_learned_weight (bool): Whether to use learned weights.
@@ -119,7 +122,8 @@ class HamGNNPlusPlusOut(nn.Module):
                  zero_point_shift: bool = False,
                  add_H_nonsoc: bool = False,
                  get_nonzero_mask_tensor: bool = False,
-                 calculate_sparsity: bool = True
+                 calculate_sparsity: bool = True,
+                 overlap_reference: Optional[dict] = None
                  ):
         
         super().__init__()
@@ -169,6 +173,24 @@ class HamGNNPlusPlusOut(nn.Module):
         # Initialize configurations
         self._configure_band_num_control(band_num_control)
         self._initialize_basis_information()
+        self.overlap_reference = None
+        if overlap_reference is not None:
+            if (self.ham_type != "openmx" or not ham_only or not spin_constrained
+                    or not collinear_spin or soc_switch or not symmetrize or not use_learned_weight):
+                raise ValueError("overlap_reference needs a symmetric, Hamiltonian-only "
+                                 "collinear OpenMX model with learned weights and no SOC")
+            if add_H0 or add_H_nonsoc or zero_point_shift:
+                raise ValueError("overlap_reference requires add_H0, add_H_nonsoc and "
+                                 "zero_point_shift to be false")
+            if not isinstance(overlap_reference, dict):
+                raise ValueError("overlap_reference must be a mapping or null")
+            options = dict(overlap_reference)
+            self.basis_def = reference_basis(
+                self.basis_def, self.row, options.pop("basis_overrides", {})
+            )
+            self.overlap_reference = OverlapReference(
+                **options, basis_def=self.basis_def, nao_max=nao_max
+            )
         self._validate_input_irreps(irreps_in_node)
         self._initialize_irreducible_representations()
         
@@ -1251,7 +1273,7 @@ class HamGNNPlusPlusOut(nn.Module):
 
         # Count edges per crystal using scatter operation
         edge_counter = torch.ones_like(source_nodes)
-        edges_per_crystal = scatter(edge_counter, data.batch[source_nodes], dim=0)
+        edges_per_crystal = scatter(edge_counter, data.batch[source_nodes], dim=0, dim_size=len(atoms_per_crystal))
 
         # Split off-site Hamiltonians by crystal based on edge counts
         offsite_by_crystal = torch.split(offsite_hamiltonians, edges_per_crystal.tolist(), dim=0)
@@ -1787,14 +1809,20 @@ class HamGNNPlusPlusOut(nn.Module):
 
         # Count edges per crystal and split edge data
         edge_counter = torch.ones_like(source_indices)
-        edges_per_crystal = scatter(edge_counter, crystal_data.batch[source_indices], dim=0)
+        edges_per_crystal = scatter(edge_counter, crystal_data.batch[source_indices], dim=0, dim_size=batch_size)
         edge_index_offsets = torch.cumsum(edges_per_crystal, dim=0) - edges_per_crystal
 
         offsite_hamiltonians_by_crystal = torch.split(offsite_hamiltonian, edges_per_crystal.tolist(), dim=0)
         offsite_overlaps_by_crystal = torch.split(crystal_data.Soff, edges_per_crystal.tolist(), dim=0)
 
-        # Prepare derivatives if exporting reciprocal values
-        if export_reciprocal_values:
+        # Independent geometry files may contain S but no dS. Never invent
+        # zero derivatives just to export the reconstructed H(k) and S(k).
+        with_derivatives = export_reciprocal_values
+        if export_reciprocal_values and getattr(self, "overlap_reference", None) is not None:
+            if hasattr(crystal_data, "dSon") != hasattr(crystal_data, "dSoff"):
+                raise ValueError("supply both dSon and dSoff, or neither")
+            with_derivatives = hasattr(crystal_data, "dSon")
+        if with_derivatives:
             onsite_overlap_derivatives = torch.split(crystal_data.dSon, atoms_per_crystal.tolist(), dim=0)
             offsite_overlap_derivatives = torch.split(crystal_data.dSoff, edges_per_crystal.tolist(), dim=0)
 
@@ -1837,7 +1865,7 @@ class HamGNNPlusPlusOut(nn.Module):
                 )).type_as(onsite_hamiltonian)
             )
 
-            if export_reciprocal_values:
+            if with_derivatives:
                 overlap_derivatives_k = torch.view_as_complex(
                     torch.zeros((
                         self.num_k, num_atoms, num_atoms, self.nao_max, self.nao_max, 3, 2
@@ -1856,7 +1884,7 @@ class HamGNNPlusPlusOut(nn.Module):
                 -1, self.nao_max, self.nao_max
             )[None, atom_indices, :, :].type_as(overlap_k)
 
-            if export_reciprocal_values:
+            if with_derivatives:
                 overlap_derivatives_k[:, atom_indices, atom_indices, :, :, :] += onsite_overlap_derivatives[crystal_idx].reshape(
                     -1, self.nao_max, self.nao_max, 3
                 )[None, atom_indices, :, :, :].type_as(overlap_derivatives_k)
@@ -1899,7 +1927,7 @@ class HamGNNPlusPlusOut(nn.Module):
                 )
 
             # Add derivative terms if needed
-            if export_reciprocal_values:
+            if with_derivatives:
                 offsite_ds_reshaped = offsite_overlap_derivatives[crystal_idx].reshape(
                     edges_per_crystal[crystal_idx], self.nao_max, self.nao_max, 3
                 )
@@ -1926,7 +1954,7 @@ class HamGNNPlusPlusOut(nn.Module):
             overlap_k = torch.swapaxes(overlap_k, -2, -3)
             overlap_k = overlap_k.reshape(-1, num_atoms * self.nao_max, num_atoms * self.nao_max)
 
-            if export_reciprocal_values:
+            if with_derivatives:
                 overlap_derivatives_k = torch.swapaxes(overlap_derivatives_k, -3, -4)
                 overlap_derivatives_k = overlap_derivatives_k.reshape(-1, num_atoms * self.nao_max, num_atoms * self.nao_max, 3)
 
@@ -1940,7 +1968,7 @@ class HamGNNPlusPlusOut(nn.Module):
             overlap_k = torch.masked_select(overlap_k, mask)
             overlap_k = overlap_k.reshape(self.num_k, num_orbitals, num_orbitals)
 
-            if export_reciprocal_values:
+            if with_derivatives:
                 derivative_mask = orbital_interaction_masks[crystal_idx].unsqueeze(-1).repeat(self.num_k, 1, 1, 3) > 0
                 overlap_derivatives_k = torch.masked_select(overlap_derivatives_k, derivative_mask)
                 overlap_derivatives_k = overlap_derivatives_k.reshape(self.num_k, num_orbitals, num_orbitals, 3)
@@ -2007,7 +2035,8 @@ class HamGNNPlusPlusOut(nn.Module):
                 # Store reciprocal space matrices
                 reciprocal_hamiltonians.append(hamiltonian_k)
                 reciprocal_overlaps.append(overlap_k)
-                reciprocal_overlap_derivatives.append(overlap_derivatives_k)
+                if with_derivatives:
+                    reciprocal_overlap_derivatives.append(overlap_derivatives_k)
 
             # Store results
             band_energies.append(torch.transpose(eigenvalues, dim0=-1, dim1=-2))
@@ -2023,7 +2052,7 @@ class HamGNNPlusPlusOut(nn.Module):
             wavefunctions = torch.stack(wavefunctions, dim=0)
             hamiltonians_k_space = torch.stack(reciprocal_hamiltonians, dim=0)
             overlaps_k_space = torch.stack(reciprocal_overlaps, dim=0)
-            overlap_derivatives_k_space = torch.stack(reciprocal_overlap_derivatives, dim=0)
+            overlap_derivatives_k_space = torch.stack(reciprocal_overlap_derivatives, dim=0) if with_derivatives else None
             return band_energies, wavefunctions, hamiltonians_k_space, overlaps_k_space, overlap_derivatives_k_space, band_gaps
         else:
             # Flatten wavefunctions and return
@@ -2875,14 +2904,14 @@ class HamGNNPlusPlusOut(nn.Module):
         effective = z.new_zeros((), dtype=torch.long)
 
         # On-site blocks: sum_i (n_i^2); unknown elements default to nao_max^2 (matches legacy behavior).
-        if hasattr(data, "Hon"):
+        if hasattr(data, "Hon") or self.overlap_reference is not None:
             num_atoms = int(z.numel())
             total = total + int(num_atoms * nao_max_squared)
             n_i = n_orbital[z]
             effective = effective + (n_i * n_i).sum()
 
         # Off-site blocks: sum_e (n_src*n_dst) if both defined else nao_max^2 (matches legacy behavior).
-        if hasattr(data, "Hoff") and hasattr(data, "edge_index"):
+        if (hasattr(data, "Hoff") or self.overlap_reference is not None) and hasattr(data, "edge_index"):
             edge_index = data.edge_index
             num_edges = int(edge_index.shape[1])
             total = total + int(num_edges * nao_max_squared)
@@ -2996,6 +3025,14 @@ class HamGNNPlusPlusOut(nn.Module):
         # Validate that all elements in the data are present in basis_def
         self.validate_elements_in_basis_def(data)
         
+        # A geometry-only graph has neither SCF labels nor the legacy placeholders.
+        reference = self.overlap_reference
+        if reference is not None:
+            if self.add_H0 or self.zero_point_shift or 'H0_u' in data:
+                raise ValueError("overlap_reference cannot use legacy H0 or label alignment")
+            if ('Hon' in data) != ('Hoff' in data) or ('Son' in data) != ('Soff' in data):
+                raise ValueError("provide both onsite and offsite blocks or omit both")
+
         # Data format compatibility handling
         if 'H0_u' in data:
             # Handle legacy format from Hongyu yu's data
@@ -3009,9 +3046,9 @@ class HamGNNPlusPlusOut(nn.Module):
             data.Hoff = torch.stack([data.H_u[len(data.z):], data.H_d[len(data.z):]], dim=1).flatten(2)
 
         # Prepare combined Hamiltonian and overlap matrices if not present
-        if 'hamiltonian' not in data:
+        if reference is None and 'hamiltonian' not in data:
             data.hamiltonian = self.concatenate_hamiltonians_by_crystal(data, data.Hon, data.Hoff)
-        if 'overlap' not in data:
+        if reference is None and 'overlap' not in data:
             data.overlap = self.concatenate_hamiltonians_by_crystal(data, data.Son, data.Soff)
 
         # Extract node and edge attributes from graph representation
@@ -3637,8 +3674,13 @@ class HamGNNPlusPlusOut(nn.Module):
                         offsite_hamiltonian.reshape(-1, self.nao_max, self.nao_max) + H_heisen_J_offsite[:, 1, :, 1, :]
                     ], dim=1).reshape(-1, 2, (self.nao_max)**2)
 
-            # Add reference H0 terms if enabled
-            if self.add_H0:
+            # Reconstruct once. Matrix MAE/MSE against H_SCF then sees exactly
+            # the residual error. All band and export paths consume physical H.
+            if reference is not None:
+                collinear_onsite, collinear_offsite = _finalize_collinear(
+                    self, data, collinear_onsite, collinear_offsite, inverse_edge_indices
+                )
+            elif self.add_H0:
                 if not self.collinear_spin:
                     soc_onsite_real = soc_onsite_real + data.Hon0
                     soc_offsite_real = soc_offsite_real + data.Hoff0
@@ -3703,10 +3745,18 @@ class HamGNNPlusPlusOut(nn.Module):
             else:
                 # For collinear spin or non-SOC case
                 collinear_hamiltonian = self.concatenate_hamiltonians_by_crystal(data, collinear_onsite, collinear_offsite)
-                data.hamiltonian = self.concatenate_hamiltonians_by_crystal(data, data.Hon, data.Hoff)
+                has_targets = 'Hon' in data
+                if has_targets:
+                    data.hamiltonian = self.concatenate_hamiltonians_by_crystal(data, data.Hon, data.Hoff)
 
                 # Calculate band structure if requested
                 if self.calculate_band_energy:
+                    if reference is not None and 'Son' not in data:
+                        # A label-free graph still has the physical geometry overlap.
+                        spectral_data = copy.copy(data)
+                        spectral_data.Son, spectral_data.Soff = data.Sgon, data.Sgoff
+                    else:
+                        spectral_data = data
                     k_vectors = []
                     for idx in range(data.batch[-1] + 1):
                         lattice_vectors = data.cell
@@ -3761,14 +3811,15 @@ class HamGNNPlusPlusOut(nn.Module):
 
                     # Store k-vectors for band structure calculation
                     data.k_vecs = torch.stack(k_vectors, dim=0)
+                    spectral_data.k_vecs = data.k_vecs
 
                     if self.export_reciprocal_values:
                         # Calculate band structure for both spin channels with reciprocal space matrices
                         band_energy_up, wavefunction_up, HK_up, SK_up, dSK_up, gap_up = self.calculate_band_energies(
-                            collinear_onsite[:, 0, :], collinear_offsite[:, 0, :], data, True
+                            collinear_onsite[:, 0, :], collinear_offsite[:, 0, :], spectral_data, True
                         )
                         band_energy_down, wavefunction_down, HK_down, SK_down, dSK_down, gap_down = self.calculate_band_energies(
-                            collinear_onsite[:, 1, :], collinear_offsite[:, 1, :], data, True
+                            collinear_onsite[:, 1, :], collinear_offsite[:, 1, :], spectral_data, True
                         )
 
                         H_sym = None
@@ -3779,26 +3830,26 @@ class HamGNNPlusPlusOut(nn.Module):
                     else:
                         # Calculate band structure for both spin channels
                         band_energy_up, wavefunction_up, gap_up, H_sym = self.calculate_band_energies(
-                            collinear_onsite[:, 0, :], collinear_offsite[:, 0, :], data
+                            collinear_onsite[:, 0, :], collinear_offsite[:, 0, :], spectral_data
                         )
                         band_energy_down, wavefunction_down, gap_down, H_sym = self.calculate_band_energies(
-                            collinear_onsite[:, 1, :], collinear_offsite[:, 1, :], data
+                            collinear_onsite[:, 1, :], collinear_offsite[:, 1, :], spectral_data
                         )
 
                         band_energy = torch.cat([band_energy_up, band_energy_down])
                         wavefunction = torch.cat([wavefunction_up, wavefunction_down])
                         gap = torch.cat([gap_up, gap_down])
 
-                    # Calculate reference band structure
-                    with torch.no_grad():
-                        data.band_energy_up, data.wavefunction, data.band_gap_up, data.H_sym = self.calculate_band_energies(
-                            data.Hon[:, 0, :], data.Hoff[:, 0, :], data
-                        )
-                        data.band_energy_down, data.wavefunction, data.band_gap_down, data.H_sym = self.calculate_band_energies(
-                            data.Hon[:, 1, :], data.Hoff[:, 1, :], data
-                        )
-                        data.band_energy = torch.cat([data.band_energy_up, data.band_energy_down])
-                        data.band_gap = torch.cat([data.band_gap_up, data.band_gap_down])
+                    if has_targets:
+                        with torch.no_grad():
+                            data.band_energy_up, data.wavefunction, data.band_gap_up, data.H_sym = self.calculate_band_energies(
+                                data.Hon[:, 0, :], data.Hoff[:, 0, :], spectral_data
+                            )
+                            data.band_energy_down, data.wavefunction, data.band_gap_down, data.H_sym = self.calculate_band_energies(
+                                data.Hon[:, 1, :], data.Hoff[:, 1, :], spectral_data
+                            )
+                            data.band_energy = torch.cat([data.band_energy_up, data.band_energy_down])
+                            data.band_gap = torch.cat([data.band_gap_up, data.band_gap_down])
                 else:
                     band_energy = None
                     wavefunction = None
@@ -3995,6 +4046,9 @@ class HamGNNPlusPlusOut(nn.Module):
                         'band_energy': band_energy,
                         'wavefunction': wavefunction
                     }
+
+                    if reference is not None and self.calculate_band_energy and self.export_reciprocal_values:
+                        result.update(HK=HK, SK=SK_up, dSK=dSK_up)
 
                     # Add mask tensor if requested
                     if self.get_nonzero_mask_tensor:
