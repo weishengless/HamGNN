@@ -572,6 +572,7 @@ This section provides detailed explanations of the parameter modules and paramet
 | `ham_type` | string | Type of Hamiltonian to fit | `openmx` (OpenMX Hamiltonian), `abacus` (ABACUS Hamiltonian), `siesta` (SIESTA/HONPAS), or `pasp` |
 | `nao_max` | integer | Maximum number of atomic orbitals | `14` (short-period elements), `19` (common elements), `26` (all elements supported by OpenMX); for ABACUS, `27` or `40` are options |
 | `add_H0` | boolean | Whether to add predicted H_scf to H_nonscf | `true` |
+| `overlap_reference` | mapping or null | [Independent H0 + c Sg for collinear OpenMX](#independent-collinear-openmx-reference) | `null` |
 | `add_H_nonsoc` | boolean | Add non-SOC Hamiltonian (for SOC-coupled systems) | `false` |
 | `symmetrize` | boolean | Whether to apply Hermitian constraints to Hamiltonian | `true` |
 | `calculate_band_energy` | boolean | Whether to calculate bands for band training | `false` (primary training), `true` (secondary training) |
@@ -593,6 +594,87 @@ This section provides detailed explanations of the parameter modules and paramet
 | `return_forces` | boolean | Compute atomic forces during forward pass | `false` |
 | `create_graph` | boolean | Create computational graph for backprop (required for force derivatives) | `false` |
 | `calculate_sparsity` | boolean | Calculate sparsity ratio for loss correction | `true` |
+
+#### Independent collinear OpenMX reference
+
+Use this option when both spin channels share a geometry-dependent reference.
+Generate [independent OpenMX graphs](DFT_interfaces/openmx/magnetism/README.md#independent-collinear-reference)
+with `graph_data.independent_reference: true`. Specify a fixed train/validation/test
+split in `dataset_params.split_file` for comparable runs. A minimal change to the
+training YAML is
+
+```yaml
+output_nets:
+  HamGNN_out:
+    ham_type: openmx
+    ham_only: true
+    symmetrize: true
+    spin_constrained: true
+    collinear_spin: true
+    soc_switch: false
+    add_H0: false
+    zero_point_shift: false
+    overlap_reference:
+      mode: fit
+      unit: eV
+```
+
+The head uses learned exchange weights. Legacy `add_H0`, `add_H_nonsoc` and
+target-dependent `zero_point_shift` must be off. Omitting `overlap_reference`
+keeps the existing model and state-dict layout.
+
+```text
+B = f (H0 + c Sg)              # same for both spins
+H_pred[spin] = B + residual[spin]
+X = f Sg
+Y[spin] = H_SCF[spin] - f H0
+c = sum(w X Y) / sum(w X X)    # sum over entries, structures and BOTH spins
+```
+
+Matrix MAE/MSE against the physical target measures the error of the learned
+residual against `H_SCF - B`. Band losses and exports use the reconstructed
+Hamiltonian directly. Use the exported `prediction_hamiltonian.npy` as-is.
+The [collinear band reader](DFT_interfaces/openmx/band_cal.py) uses the graph's
+orbital mask and physical overlap, falling back to Sg on geometry-only graphs.
+It leaves energies on the original scale for these graphs. The uniform
+eigenvalue shift by c holds for f = 1 and Sg = S. A spatial taper generally
+breaks that identity.
+
+Lightning fits once in `on_fit_start` on the training subset, before validation
+or optimization. Each rank reads a disjoint slice without sampler padding.
+Numerator and denominator are separately summed in FP64. Valid onsite and
+directed offsite entries have weight one. The standalone fit also accepts
+half-stored pairs and weights a missing reverse by two. Prediction requires
+both directions. The scalar, unit, orbital mapping, convention and taper are
+saved in the output module's state dict. Reload using the same enabled head and
+basis. Validation, resume and inference reuse the saved scalar. For a custom
+training loop call `head.overlap_reference.fit(train_split)` on the indexable
+training subset before the first forward.
+
+- To skip fitting, replace the mapping with, for example,
+  `{mode: fixed, coefficient: 0.25, unit: eV}`. The example is illustrative.
+  The coefficient unit is `eV` or `Hartree`. The graph field `reference_unit`
+  specifies the units of both Hamiltonians. One Hartree is 27.211386245988 eV.
+- The reference is untapered by default. Set, for example,
+  `taper: {width: 1.0, radii: {6: 3.0, 8: 3.5}}` inside the mapping to switch
+  offsite blocks smoothly to zero over the last `width` before the sum of
+  the two PAO radii. Supply every element by atomic number. Use the units
+  of `pos` and `nbr_shift` (Bohr for the OpenMX packer). Onsites have f = 1.
+- If the PAO basis differs from the head defaults, set `basis_overrides`
+  inside the mapping. Keys are atomic numbers and values are ordered lists
+  of active zero-based orbital slots matching the packer's species overrides.
+  Select complete shells. The graph, head and checkpoint must agree.
+- For inference pack with `reference_only: true` as well, then run the
+  checkpoint in test mode on the geometry-only dataset. Keep labelled and
+  unlabelled batches separate. Distributed test export uses one graph per
+  batch to restore dataset order and remove sampler padding. When requesting
+  reciprocal output without overlap derivatives, `dSK` is `None`.
+- Tabulated H0 and Sg carry no position derivatives. Computing physical forces
+  or couplings also requires the geometry response of the reference and basis.
+
+Run `PYTHONPATH=. python tests/compare_overlap_reference.py` for a small CPU
+comparison of direct H, H0 and H0 + c Sg with identical initial weights and
+optimizer budgets. Its synthetic chain tests the implementation only.
 
 #### Smooth collinear blocks on external graphs (Python API)
 
@@ -625,7 +707,11 @@ response saturates continuously at unit magnitude. The returned tensor has
 shape `[n_atoms + n_output_edges, 2, nao_max**2]`, with onsite rows first and
 an explicit final Hermitian projection. The exchange sums follow the existing
 cell-image convention. Keep a consistent choice of unit-cell representatives.
-External reference matrices and overlap require separate continuity checks.
+With `overlap_reference` enabled, supply geometry blocks in the environment
+edge order. `prepare_graphs` selects the requested image rows. The saved taper
+must match the PAO envelope on those rows. The envelope is applied once to
+the residual and once to the separate reference before addition. External
+reference matrices and overlap require separate continuity checks.
 This API leaves the standard training entry point unchanged.
 
 ### representation_nets.HamGNN_pre (Representation Network Parameters)
