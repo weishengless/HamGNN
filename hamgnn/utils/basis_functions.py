@@ -10,6 +10,14 @@ from torch_geometric.nn.models.dimenet_utils import real_sph_harm
 from .cutoff_functions import cutoff_function
 from .activation import softplus_inverse
 
+
+def _radial_column(r: torch.Tensor, cutoff: torch.Tensor) -> torch.Tensor:
+    """Keep floating input precision and promote integer distances to the module dtype."""
+    if not r.is_floating_point() and not r.is_complex():
+        r = r.to(dtype=cutoff.dtype)
+    return r.reshape(-1, 1)
+
+
 """
 computes radial basis functions with Bernstein polynomials
 """
@@ -36,7 +44,7 @@ class BernsteinRadialBasisFunctions(nn.Module):
 
     def forward(self, r):
         # Broadcast one distance per edge against all Bernstein channels.
-        r = r.reshape(-1, 1)
+        r = _radial_column(r, self.cutoff)
         x = r / self.cutoff
         # A neighbor list may retain edges at or past the cutoff. Avoid
         # evaluating singular logs even on rows that will be multiplied by 0.
@@ -72,7 +80,7 @@ class ExponentialBernsteinRadialBasisFunctions(nn.Module):
         nn.init.constant_(self._alpha,  softplus_inverse(self.ini_alpha))
 
     def forward(self, r):
-        r = r.reshape(-1, 1)
+        r = _radial_column(r, self.cutoff)
         x = -F.softplus(self._alpha) * r
         # At zero, exp(x) = 1 and only the channel with v = 0 survives.
         # Keep expm1 for short distances where 1 - exp(x) loses precision.
@@ -100,7 +108,7 @@ class ExponentialGaussianRadialBasisFunctions(nn.Module):
         nn.init.constant_(self._alpha,  softplus_inverse(self.ini_alpha))
 
     def forward(self, r):
-        r = r.reshape(-1, 1)
+        r = _radial_column(r, self.cutoff)
         x = torch.exp(-F.softplus(self._alpha) * r)
         basis = torch.exp(-self.width * (x - self.center).square())
         return cutoff_function(r, self.cutoff) * basis.to(r)
