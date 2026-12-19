@@ -99,6 +99,23 @@ def test_checkpoint_supports_double_backward_and_repeated_gradients():
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 @pytest.mark.parametrize("rbf", RADIAL_BASES)
+def test_integer_distances_preserve_fractional_radial_values(dtype, rbf):
+    basis = RADIAL_BASES[rbf](7, 4.).to(dtype)
+    distances = torch.tensor([[1], [2]])
+    actual = basis(distances)
+    expected = basis(distances.to(dtype))
+    assert actual.dtype == dtype and actual.abs().sum() > 0
+    torch.testing.assert_close(actual, expected)
+    torch.testing.assert_close(basis(distances.flatten().int()), expected)
+    if rbf.startswith("exp-"):
+        grad, = torch.autograd.grad(actual[:, 0].sum(), basis._alpha)
+        reference, = torch.autograd.grad(expected[:, 0].sum(), basis._alpha)
+        assert torch.isfinite(grad) and grad.abs() > 0
+        torch.testing.assert_close(grad, reference)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize("rbf", RADIAL_BASES)
 def test_radial_shape_support_and_derivatives(dtype, rbf):
     # Unequal counts catch accidental elementwise pairing of edges and channels.
     basis = RADIAL_BASES[rbf](7, 4.)

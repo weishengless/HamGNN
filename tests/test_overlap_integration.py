@@ -160,7 +160,8 @@ def test_continuous_selected_image_taper_and_derivatives():
     torch.testing.assert_close(y[:, 0], y[:, 1])
     dy, = torch.autograd.grad(y[2, 0, 0], batch.pos)
     assert dy[1, 0].item() == pytest.approx(1.875 * .11)
-    selected.envelope = torch.ones(2)
+    # A larger support radius gives a unit gate at the same distance.
+    selected = prepare_graphs(batch, torch.tensor([3, 2]), torch.full((2,), 1.75), 4., 1.)
     with pytest.raises(ValueError, match="envelope"):
         collinear_blocks(model, selected, features(batch), torch.ones(2))
 

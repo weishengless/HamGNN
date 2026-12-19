@@ -745,7 +745,11 @@ Supply the usual geometric graph fields (`pos`, `z`, `node_counts`, `batch`,
 signed moment per atom. Match length units throughout, including the width of
 the final taper. The saturation scale uses the units of the moments. The two
 values in the example are illustrative. Rebuild both neighbor lists and
-envelopes for each geometry. For a shared graph, supply only PAO pairs,
+envelopes for each geometry. At fixed geometry the same prepared topology
+can serve multiple forward and backward passes. Enable position gradients
+on the shared floating-point position tensor before the forward pass.
+Both gates are evaluated afresh, including when gradients are enabled
+after graph preparation. For a shared graph, supply only PAO pairs,
 select all rows, and set `single_graph=True`.
 
 Include each directed `(source, destination, cell_shift)` only once, even for

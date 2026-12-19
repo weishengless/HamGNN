@@ -13,6 +13,8 @@ from typing import Any
 import torch
 from torch import Tensor
 
+from ..utils.periodic import validate_cartesian_shifts
+
 
 def _quintic(x: Tensor) -> Tensor:
     # Evaluate from the closer endpoint to avoid cancellation near 1.
@@ -41,18 +43,41 @@ def _even(x: Tensor, inverse: Tensor) -> Tensor:
 
 @dataclass
 class PairGraphs:
-    """Two shallow graph copies. Rebuild after changing positions or the cell."""
+    """Fixed topology with fresh autograd graphs for each envelope evaluation."""
 
-    environment: Any
+    _environment: Any
     output: Any
     rows: Tensor
-    envelope: Tensor
+    radii: Tensor
     cutoff: float
+    width: float
+    single_graph: bool
+
+    def _gate(self, graph, orbital_support):
+        src, dst = graph.edge_index
+        length = torch.linalg.vector_norm(graph.pos[dst] + graph.nbr_shift - graph.pos[src], dim=-1)
+        limit = self.cutoff
+        if orbital_support:
+            radii = self.radii.to(graph.pos)
+            limit = radii[src] + radii[dst]
+        return _even(_quintic((limit - length) / self.width), graph.inv_edge_idx)
+
+    @property
+    def environment(self):
+        # The caller may enable gradients after preparation. Never reuse a
+        # detached gate or the saved tensors of an earlier backward pass.
+        graph = copy(self._environment)
+        graph.hamgnn_message_envelope = self._gate(graph, self.single_graph)
+        return graph
+
+    @property
+    def envelope(self):
+        return self._gate(self.output, True)
 
 
 def prepare_graphs(data, rows: Tensor, radii: Tensor, cutoff: float, width: float,
                    *, single_graph: bool = False) -> PairGraphs:
-    """Validate one external graph and compute the two compact envelopes.
+    """Validate one external graph and prepare the two compact envelopes.
 
     `radii` contains one orbital radius per atom. All lengths use the units
     of `data.pos`. Pass the representation's radial cutoff as `cutoff`.
@@ -65,6 +90,8 @@ def prepare_graphs(data, rows: Tensor, radii: Tensor, cutoff: float, width: floa
     n = len(data.z)
     if data.node_counts.numel() != 1 or data.node_counts.item() != n:
         raise ValueError("expected exactly one structure")
+    if data.pos.shape != (n, 3) or not data.pos.is_floating_point():
+        raise ValueError("expected floating point positions of shape [N, 3]")
     if radii.shape != (n,) or not torch.isfinite(radii).all() or (radii <= 0).any():
         raise ValueError("expected a finite positive radius per atom")
     if (data.edge_index.ndim != 2 or data.edge_index.size(0) != 2
@@ -85,7 +112,7 @@ def prepare_graphs(data, rows: Tensor, radii: Tensor, cutoff: float, width: floa
         raise ValueError("invalid inverse indices")
     if not (torch.equal(inv[inv], torch.arange(e, device=inv.device))
             and torch.equal(src[inv], dst)
-            and torch.equal(data.cell_shift[inv], -data.cell_shift)
+            and torch.equal(data.cell_shift[inv].long(), -data.cell_shift.long())
             and torch.allclose(data.nbr_shift[inv], -data.nbr_shift)):
         raise ValueError("reverse edges must use opposite periodic images")
     # Even unselected edges contribute to the convolution before PAO selection.
@@ -97,9 +124,7 @@ def prepare_graphs(data, rows: Tensor, radii: Tensor, cutoff: float, width: floa
         if (not isinstance(cell, Tensor) or cell.shape not in ((3, 3), (1, 3, 3))
                 or not torch.isfinite(cell).all()):
             raise ValueError("expected one finite 3 by 3 cell")
-        expected = data.cell_shift.double() @ cell.reshape(3, 3).double()
-        if not torch.allclose(data.nbr_shift.double(), expected, atol=1e-6, rtol=1e-6):
-            raise ValueError("nbr_shift must equal cell_shift @ cell")
+        validate_cartesian_shifts(data.cell_shift, data.nbr_shift, cell)
     rank = torch.full_like(inv, -1)
     rank[rows] = torch.arange(len(rows), device=rows.device)
     reverse = rank[inv[rows]]
@@ -107,16 +132,14 @@ def prepare_graphs(data, rows: Tensor, radii: Tensor, cutoff: float, width: floa
         raise ValueError("output rows must be unique and closed under reversal")
     if single_graph and len(rows) != e:
         raise ValueError("single_graph requires all edges in the output")
-    radii = radii.to(data.pos)
-    support = radii[src] + radii[dst]
+    radii_for_check = radii.to(data.pos)
+    support = radii_for_check[src] + radii_for_check[dst]
     if (support > cutoff).any() or (support < width).any():
         raise ValueError("PAO support must lie within [width, cutoff]")
     length = torch.linalg.vector_norm(data.pos[dst] + data.nbr_shift - data.pos[src], dim=-1)
     if not torch.isfinite(length).all() or (length <= 0).any():
         raise ValueError("expected finite nonzero edge lengths")
-    limit = support if single_graph else cutoff
     env, out = copy(data), copy(data)
-    env.hamgnn_message_envelope = _even(_quintic((limit - length) / width), inv)
     # Scatter operations require int64 even when input indices fit in int32.
     env.edge_index = data.edge_index.long()
     out.edge_index = env.edge_index[:, rows]
@@ -135,8 +158,7 @@ def prepare_graphs(data, rows: Tensor, radii: Tensor, cutoff: float, width: floa
         for field in ("Hoff", "Soff"):
             if getattr(data, field, None) is not None:
                 setattr(out, field, getattr(data, field)[rows])
-    gate = _even(_quintic((support[rows] - length[rows]) / width), reverse)
-    return PairGraphs(env, out, rows, gate, cutoff)
+    return PairGraphs(env, out, rows.clone(), radii, cutoff, width, single_graph)
 
 
 def _exchange(graph, spin, j_on, j_off):
@@ -187,12 +209,13 @@ def collinear_blocks(head, graphs: PairGraphs, features, spin: Tensor) -> Tensor
     w_on, w_off = pair(head.onsite_weight_network, head.offsite_weight_network)
     j_on = head.construct_j_coupling_matrix(head.onsite_J_network(node)).flatten(1)
     j_off = head.construct_j_coupling_matrix(head.offsite_J_network(edge)).flatten(1)
-    gate = graphs.envelope.to(j_on)
+    envelope = graphs.envelope
+    gate = envelope.to(j_on)
     on, off = _exchange(g, spin.to(j_on), j_on, j_off * gate[:, None])
     m_on, m_off = w_on * on, w_off * off
     sites = torch.stack((base_on + m_on, base_on - m_on), dim=1)
     bonds = torch.stack((base_off + m_off, base_off - m_off), dim=1) * gate[:, None, None]
-    sites, bonds = _finalize_collinear(head, g, sites, bonds, inv, graphs.envelope)
+    sites, bonds = _finalize_collinear(head, g, sites, bonds, inv, envelope)
     return torch.cat((sites, bonds))
 
 
@@ -221,5 +244,5 @@ def continuous_collinear(representation, head, graphs: PairGraphs,
         raise ValueError("the envelope and representation cutoffs must agree")
     if representation.build_internal_graph:
         raise ValueError("use an external message graph")
-    features = representation(copy(graphs.environment))
+    features = representation(graphs.environment)
     return collinear_blocks(head, graphs, features, smooth_moment(moments, saturation))
