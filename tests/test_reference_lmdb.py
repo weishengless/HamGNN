@@ -127,3 +127,167 @@ def test_distributed_export_reorders_and_removes_padding(tmp_path):
     model.on_test_epoch_end()
     values = np.load(tmp_path / "prediction_hamiltonian.npy")
     np.testing.assert_array_equal(values[:, 0, 0], np.arange(5))
+
+
+@pytest.mark.parametrize("key, indices, error", [
+    ("train_idx", [0, -1], "0 <= index"),
+    ("val_idx", [3], "0 <= index"),
+    ("test_idx", [0, 0], "duplicate"),
+    ("train_idx", [1, 1], "duplicate"),
+    ("train_idx", [1, 2], "disjoint"),
+    ("test_idx", [1], "disjoint"),
+    ("test_idx", [2], "disjoint"),
+    ("train_idx", [True], "integer"),
+    ("train_idx", [1.0], "integer"),
+    ("val_idx", [[2]], "one-dimensional"),
+    ("test_idx", 0, "one-dimensional"),
+    ("test_idx", None, "missing"),
+])
+def test_explicit_split_rejects_invalid_rows_in_all_partitions(tmp_path, key, indices, error):
+    split = tmp_path / "bad.npz"
+    rows = dict(train_idx=[1], val_idx=[2], test_idx=[0])
+    if indices is None:
+        del rows[key]
+    else:
+        rows[key] = indices
+    np.savez(split, **rows)
+    dm = graph_data_module([graph(i) for i in range(3)], split_file=str(split))
+    with pytest.raises(ValueError, match=error):
+        dm.setup("fit")
+
+
+@pytest.mark.parametrize("fmt", ["npz", "lmdb"])
+def test_negative_alias_fails_before_preload(tmp_path, fmt):
+    path = str(tmp_path / f"graphs.{fmt}")
+    if fmt == "npz":
+        np.savez(path, graph={i: graph(i) for i in range(3)})
+    else:
+        with lmdb.open(path) as env, env.begin(write=True) as txn:
+            txn.put(b"num_graphs", b"3")
+            for i in range(3):
+                txn.put(f"graph_{i}".encode(), pickle.dumps(graph(i)))
+    split = str(tmp_path / "indices.npz")
+    np.savez(split, train_idx=[0, -1], val_idx=[2], test_idx=[1])
+    dm = graph_data_module(path, split_file=split, preload=2,
+                           transform=lambda g: pytest.fail("unexpected graph read"))
+    with pytest.raises(ValueError, match="0 <= index"):
+        dm.setup("fit")
+    # Old archives encode an empty Python list as float64.
+    np.savez(split, train_idx=[1, 0], val_idx=[2], test_idx=[])
+    dm.transform = None
+    dm.setup("fit")
+    assert dm.train_data.indices == [1, 0]
+
+
+def _export_model(tmp_path, world_size, bands=False):
+    dm = graph_data_module([graph(i) for i in range(3)], batch_size=2, num_workers=0, test_mode=True)
+    dm.setup("test")
+    output = torch.nn.Module()
+    output.derivative = False
+    output.overlap_reference = OverlapReference("fixed", 0.)
+    output.calculate_band_energy = bands
+    model = Model(torch.nn.Identity(), output, [], [])
+    dm.trainer = model.trainer = SimpleNamespace(
+        lightning_module=model, world_size=world_size, logger=SimpleNamespace(log_dir=tmp_path)
+    )
+    return model, dm
+
+
+@pytest.mark.parametrize("world_size,batch_size", [(1, 1), (1, 2), (2, 2)])
+def test_band_export_is_crystal_major_with_offsets_and_k_points(tmp_path, world_size, batch_size):
+    model, dm = _export_model(tmp_path, world_size, bands=True)
+    dm.test_batch_size = batch_size
+    loader = dm.test_dataloader()
+    assert loader.batch_size == 1
+    batches = list(loader)
+    for i in ([0, 2, 1, 0] if world_size == 2 else range(3)):
+        batch = batches[i]
+        batch.k_vecs = torch.full((1, 2, 3), float(i))
+        bands = np.repeat([[10 * i, 10 * i], [10 * i + 1, 10 * i + 1]], i + 1, axis=0)
+        model._collect_test_output(batch, {"pred": {"band_energy": bands}, "target": None})
+    model.on_test_epoch_end()
+    energies = np.load(tmp_path / "prediction_band_energy.npy")
+    np.testing.assert_array_equal(energies[:, 0], [0, 1, 10, 10, 11, 11, 20, 20, 20, 21, 21, 21])
+    np.testing.assert_array_equal(np.load(tmp_path / "prediction_band_offsets.npy"), [0, 2, 6, 12])
+    k = np.load(tmp_path / "prediction_k_vecs.npy")
+    assert k.shape == (3, 2, 3)
+    np.testing.assert_array_equal(k[:, 0, 0], [0, 1, 2])
+
+
+def test_reference_serial_matrix_export_keeps_batch_size(tmp_path):
+    model, dm = _export_model(tmp_path, 1)
+    assert dm.test_dataloader().batch_size == 2
+    model.output_module.overlap_reference = None
+    model.output_module.calculate_band_energy = True
+    assert dm.test_dataloader().batch_size == 2
+
+
+def test_distributed_labelled_metrics_exclude_sampler_copies(tmp_path, monkeypatch):
+    model, dm = _export_model(tmp_path, 2)
+    model.losses = [dict(metric=torch.nn.L1Loss(), prediction="hamiltonian",
+                         target="hamiltonian", loss_weight=2.)]
+    model.metrics = [dict(metric=torch.nn.MSELoss(), prediction="hamiltonian", target="hamiltonian")]
+    logs = {}
+
+    def predict(batch):
+        batch.hamiltonian = batch.Hon
+        return {"hamiltonian": torch.zeros_like(batch.Hon)}
+
+    monkeypatch.setattr(model, "forward", predict)
+    monkeypatch.setattr(model, "log", lambda name, value, **kw: logs.update({name: float(value)}))
+    monkeypatch.setattr(model, "_plot_prediction_vs_target", lambda *a, **kw: None)
+    batches = list(dm.test_dataloader())
+    gathered = []
+    with torch.no_grad():
+        for rank_rows in ([0, 2], [1, 0]):
+            model.on_test_epoch_start()
+            for step, i in enumerate(rank_rows):
+                batch = batches[i].clone()
+                if step and i == 0:
+                    # A padded copy may sample different random k-points.
+                    batch.Hon.fill_(99.)
+                gathered.append(model.test_step(batch, step))
+    assert not logs
+    monkeypatch.setattr(model, "_gather_step_outputs", lambda _: gathered)
+    model.on_test_epoch_end()
+    assert logs == pytest.approx({"test/L1Loss_hamiltonian": 1., "test/total_loss": 2.,
+                                  "test/MSELoss_hamiltonian": 5. / 3})
+    np.testing.assert_array_equal(np.load(tmp_path / "target_hamiltonian.npy")[:, 0, 0], [0., 1., 2.])
+
+
+@pytest.mark.parametrize("invalid", ["prediction", "target"])
+def test_missing_band_edge_fails_only_for_requested_gap(tmp_path, invalid):
+    model, _ = _export_model(tmp_path, 1, bands=True)
+    model.losses = [dict(metric=torch.nn.L1Loss(), target="band_gap", prediction="band_gap", loss_weight=1.)]
+    model.metrics = model.losses
+    pred = dict(band_gap=torch.zeros(2), band_gap_valid=torch.tensor([True, True]))
+    target = {k: v.clone() for k, v in pred.items()}
+    broken = pred if invalid == "prediction" else target
+    broken["band_gap_valid"][1] = False
+    broken["band_gap"][1] = torch.nan
+    with pytest.raises(ValueError, match="occupied and an empty band"):
+        model.calculate_loss(target, pred, "training")
+    with pytest.raises(ValueError, match="occupied and an empty band"):
+        model.log_metrics(target, pred, "test")
+
+
+def test_ragged_wavefunction_loss_excludes_padding_and_its_gradient(tmp_path):
+    model, _ = _export_model(tmp_path, 1, bands=True)
+    model.losses = [dict(metric=torch.nn.MSELoss(), target="wavefunction",
+                         prediction="wavefunction", loss_weight=1.)]
+    model.metrics = model.losses
+    psi = torch.ones(4, 2, 2, 3, requires_grad=True)
+    truth = torch.zeros_like(psi)
+    truth[::2, :, 1:, :] = torch.nan
+    truth[::2, :, :, 2:] = torch.nan
+    pred = dict(wavefunction=psi, band_counts=torch.tensor([1, 2]), orbital_counts=torch.tensor([2, 3]))
+    target = dict(wavefunction=truth)
+    metrics = []
+    loss = model.calculate_loss(target, pred, "training", row_metrics=metrics)
+    model.log_metrics(target, pred, "test", row_metrics=metrics)
+    assert [v for _, v in metrics] == [1., 1.]
+    loss.backward()
+    assert torch.equal(psi.grad != 0, truth.isfinite())
+    arrays, labels = model._labelled_arrays(target, pred)
+    assert arrays["wavefunction"].size == 2 * 2 * (2 + 6)
+    assert np.isfinite(labels["wavefunction"]).all()

@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 import re
 from typing import Any, Iterable
+import warnings
 
 import numpy as np
 import torch
@@ -512,8 +513,17 @@ def _check_reference_mapping(payload, geometry, species, z, species_basis, cell)
         raise ConfigError("HS payload basis does not match configured orbital order.")
     if any(payload.get(key, "Hartree") != "Hartree" for key in ("energy_unit", "reference_unit")):
         raise ConfigError("OpenMX HS payload energies must be in Hartree.")
-    if "cell" in payload and (np.shape(payload["cell"]) != (3, 3)
-                              or not np.allclose(payload["cell"], cell, atol=1e-6, rtol=1e-6)):
+    if "cell" not in payload:
+        # Older Python producers may only supply the translations they use.
+        # These cannot constrain the lattice along e.g. a slab's vacuum axis.
+        source = "H0" if payload is geometry else "SCF"
+        warnings.warn(
+            f"{source} payload has no cell. Cannot verify the full lattice against the .dat file. "
+            "Supply a 3x3 cell in Bohr to enable verification.",
+            RuntimeWarning, stacklevel=3,
+        )
+    elif (np.shape(payload["cell"]) != (3, 3)
+          or not np.allclose(payload["cell"], cell, atol=1e-6, rtol=1e-6)):
         raise ConfigError("HS payload cell does not match the .dat lattice in Bohr.")
     if payload is not geometry:
         for key in ("edge_index", "inv_edge_idx", "cell_shift"):
@@ -541,6 +551,18 @@ def _check_reference_mapping(payload, geometry, species, z, species_basis, cell)
         raise ConfigError("Off-site edges require finite, nonzero displacement.")
 
 
+def _check_hermitian_blocks(hon, hoff, son, soff, inv, nao_max, source):
+    """Check each spin and the overlap before a solver can discard a triangle."""
+    for name, blocks, reverse in (
+        ("Hon", hon, slice(None)), ("Hoff", hoff, inv),
+        ("Son", son, slice(None)), ("Soff", soff, inv),
+    ):
+        matrix = blocks.reshape(*blocks.shape[:-1], nao_max, nao_max)
+        if (not np.isfinite(matrix).all()
+                or not np.allclose(matrix, matrix[reverse].swapaxes(-1, -2), atol=1e-7, rtol=1e-6)):
+            raise ConfigError(f"{source} {name} must be finite and Hermitian across reverse pairs.")
+
+
 def _independent_blocks(payload, species_basis, edge_index, nao_max):
     if len(payload["Hon"]) == len(payload["Hoff"]) == 1:
         payload = {**payload, "Hon": 2 * list(payload["Hon"]), "Hoff": 2 * list(payload["Hoff"])}
@@ -550,11 +572,7 @@ def _independent_blocks(payload, species_basis, edge_index, nao_max):
             raise ConfigError("Independent H0 must be shared by both spins.")
         h[:, 1] = h[:, 0]
     inv = np.asarray(payload["inv_edge_idx"], dtype=int)
-    for blocks, reverse in ((hon[:, 0], slice(None)), (son, slice(None)), (hoff[:, 0], inv), (soff, inv)):
-        matrix = blocks.reshape(-1, nao_max, nao_max)
-        if (not np.isfinite(matrix).all()
-                or not np.allclose(matrix, matrix[reverse].transpose(0, 2, 1), atol=1e-7, rtol=1e-6)):
-            raise ConfigError("Independent H0 and Sg must be finite and Hermitian across reverse pairs.")
+    _check_hermitian_blocks(hon[:, 0], hoff[:, 0], son, soff, inv, nao_max, "Independent")
     return hon, hoff, son, soff
 
 
@@ -600,8 +618,8 @@ def build_collinear_graph(
     inv_edge_idx = np.asarray(geometry["inv_edge_idx"], dtype=int)
     if not reference_only:
         hon, hoff, son, soff = _build_collinear_hamiltonians(hs_payload, species_basis, edge_index, nao_max)
-        if independent_reference and not all(np.isfinite(x).all() for x in (hon, hoff, son, soff)):
-            raise ConfigError("SCF Hamiltonian and overlap blocks must be finite.")
+        if independent_reference:
+            _check_hermitian_blocks(hon, hoff, son, soff, inv_edge_idx, nao_max, "SCF")
         extra.update(
             total_energy=torch.tensor([parse_energy(std_text)], dtype=torch.float32),
             max_scf=torch.tensor([parse_scf_iterations(std_text)], dtype=torch.long),
@@ -620,10 +638,6 @@ def build_collinear_graph(
             diagonal = blocks.reshape(-1, nao_max, nao_max).diagonal(axis1=1, axis2=2)
             if (diagonal[orbitals] <= 0).any():
                 raise ConfigError(f"{name} requires a positive diagonal on every valid orbital.")
-        if not reference_only and any(
-            np.array_equal(hon0[:, 0], hon[:, s]) and np.array_equal(hoff0[:, 0], hoff[:, s]) for s in range(2)
-        ):
-            raise ConfigError("H0 duplicates an SCF target spin channel.")
         extra.update(
             Sgon=torch.tensor(sgon, dtype=torch.float32),
             Sgoff=torch.tensor(sgoff, dtype=torch.float32),
@@ -644,6 +658,16 @@ def build_collinear_graph(
     if spin_length is None or spin_vec is None:
         spin_length, spin_vec = _build_spin_from_species(species, species_settings)
 
+    # Compare the actual stored values. Distinct reader doubles may round to
+    # identical graph tensors, including an entire copied SCF spin channel.
+    hon0 = torch.tensor(hon0, dtype=torch.float32)
+    hoff0 = torch.tensor(hoff0, dtype=torch.float32)
+    if independent_reference and not reference_only and any(
+        torch.equal(hon0[:, 0], extra["Hon"][:, s]) and torch.equal(hoff0[:, 0], extra["Hoff"][:, s])
+        for s in range(2)
+    ):
+        raise ConfigError("H0 duplicates an SCF target spin channel.")
+
     return Data(
         z=torch.LongTensor(z),
         cell=torch.tensor(cell[None, :, :] / AU_TO_ANG, dtype=torch.float32),
@@ -653,8 +677,8 @@ def build_collinear_graph(
         inv_edge_idx=torch.tensor(inv_edge_idx, dtype=torch.long),
         nbr_shift=torch.tensor(geometry["nbr_shift"], dtype=torch.float32).reshape(-1, 3),
         cell_shift=torch.tensor(geometry["cell_shift"], dtype=torch.long).reshape(-1, 3),
-        Hon0=torch.tensor(hon0, dtype=torch.float32),
-        Hoff0=torch.tensor(hoff0, dtype=torch.float32),
+        Hon0=hon0,
+        Hoff0=hoff0,
         spin_length=torch.tensor(spin_length, dtype=torch.float32),
         spin_vec=torch.tensor(spin_vec, dtype=torch.float32),
         **extra,

@@ -131,6 +131,19 @@ def _pairs(data, n, allow_half):
         if (cart.shape != (e, 3) or not torch.isfinite(cart).all()
                 or not torch.allclose(cart[paired], -cart[reverse[paired]], atol=1e-6)):
             raise ValueError("expected finite opposite nbr_shift on reverse edges")
+        cell = getattr(data, "cell", None)
+        if cell is not None:
+            count = getattr(data, "num_graphs", 1)
+            if (not isinstance(cell, Tensor) or cell.shape not in ((3 * count, 3), (count, 3, 3))
+                    or not torch.isfinite(cell).all()):
+                raise ValueError("expected one finite 3 by 3 cell per structure")
+            cells = cell.reshape(count, 3, 3).double()
+            if batch is None:
+                expected = shift.double() @ cells[0]
+            else:
+                expected = torch.bmm(shift.double()[:, None], cells[batch[src]]).squeeze(1)
+            if not torch.allclose(cart.double(), expected, atol=1e-6, rtol=1e-6):
+                raise ValueError("nbr_shift must equal cell_shift @ cell")
     return src, dst, reverse
 
 
@@ -163,7 +176,7 @@ class OverlapReference(nn.Module):
     """
 
     def __init__(self, mode="fit", coefficient=None, unit="eV", taper=None, *,
-                 basis_def=None, nao_max=None):
+                 residual_unit="Hartree", basis_def=None, nao_max=None):
         super().__init__()
         if mode == "fit" and coefficient is not None:
             raise ValueError("only fixed mode accepts a coefficient")
@@ -178,6 +191,7 @@ class OverlapReference(nn.Module):
         self._slots = None if basis_def is None else {
             int(z): tuple(map(int, orbitals)) for z, orbitals in basis_def.items()
         }
+        self.residual_unit = _check_unit(residual_unit)
         self.set_extra_state(dict(mode=mode, coefficient=coefficient, unit=unit,
                                   convention=_CONVENTION, taper=taper, ready=coefficient is not None,
                                   orbitals=self._slots))
@@ -189,7 +203,8 @@ class OverlapReference(nn.Module):
     def get_extra_state(self):
         # A Python float keeps its FP64 precision across module.float()/half().
         return dict(mode=self.mode, coefficient=self.coefficient, unit=self.unit, orbitals=deepcopy(self._slots),
-                    convention=_CONVENTION, taper=deepcopy(self.taper), ready=self.ready)
+                    residual_unit=self.residual_unit, convention=_CONVENTION,
+                    taper=deepcopy(self.taper), ready=self.ready)
 
     def set_extra_state(self, state):
         if state.get("convention") != _CONVENTION:
@@ -203,6 +218,8 @@ class OverlapReference(nn.Module):
                 isinstance(c, bool) or not isinstance(c, Real) or not math.isfinite(c))):
             raise ValueError("invalid overlap reference coefficient or readiness")
         unit, taper = _check_unit(state["unit"]), _taper_config(state["taper"])
+        # Older checkpoints implicitly used their training graphs' energy unit.
+        self.residual_unit = _check_unit(state.get("residual_unit", self.residual_unit))
         self.mode, self.coefficient = mode, None if c is None else float(c)
         self.unit, self.taper = unit, taper
 
@@ -262,6 +279,10 @@ class OverlapReference(nn.Module):
                 raise ValueError(f"{h_name} must be shared by both spins")
             s = _matrix(data, "Sg" + kind, mask, inv, 1, fitting=fitting)
             yield h.mean(1, keepdim=True), s, f, kind, mask, inv
+
+    def residual_scale(self, data):
+        """Convert the learned correction from checkpoint to graph units."""
+        return _EV[self.residual_unit] / _EV[_working_unit(data)]
 
     def blocks(self, data, *, envelope=None):
         """Return [N,1,nao²] and [E,1,nao²] in the graph's energy unit."""

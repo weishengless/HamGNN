@@ -617,6 +617,7 @@ output_nets:
     overlap_reference:
       mode: fit
       unit: eV
+      residual_unit: Hartree
 ```
 
 The head uses learned exchange weights. Legacy `add_H0`, `add_H_nonsoc` and
@@ -625,7 +626,7 @@ keeps the existing model and state-dict layout.
 
 ```text
 B = f (H0 + c Sg)              # same for both spins
-H_pred[spin] = B + residual[spin]
+H_pred[spin] = B + residual[spin]  # convert both terms to the graph unit first
 X = f Sg
 Y[spin] = H_SCF[spin] - f H0
 c = sum(w X Y) / sum(w X X)    # sum over entries, structures and BOTH spins
@@ -645,16 +646,23 @@ or optimization. Each rank reads a disjoint slice without sampler padding.
 Numerator and denominator are separately summed in FP64. Valid onsite and
 directed offsite entries have weight one. The standalone fit also accepts
 half-stored pairs and weights a missing reverse by two. Prediction requires
-both directions. The scalar, unit, orbital mapping, convention and taper are
+both directions. The scalar, both energy units, orbital mapping, convention and taper are
 saved in the output module's state dict. Reload using the same enabled head and
 basis. Validation, resume and inference reuse the saved scalar. For a custom
 training loop call `head.overlap_reference.fit(train_split)` on the indexable
 training subset before the first forward.
 
+- An explicit split archive must contain `train_idx`, `val_idx` and `test_idx`.
+  Use disjoint, one-dimensional arrays of unique zero-based indices within the
+  dataset. Empty splits are allowed.
 - To skip fitting, replace the mapping with, for example,
   `{mode: fixed, coefficient: 0.25, unit: eV}`. The example is illustrative.
-  The coefficient unit is `eV` or `Hartree`. The graph field `reference_unit`
-  specifies the units of both Hamiltonians. One Hartree is 27.211386245988 eV.
+  The coefficient uses `unit` (default `eV`). The network learns corrections
+  in `residual_unit` (default `Hartree`, matching the OpenMX packer). For older
+  checkpoints without this field, set it to the original training data unit.
+  The graph's `reference_unit` specifies the units of H0, H_SCF, the reconstructed
+  prediction and its matrix loss inputs. Use one unit per batch. One Hartree
+  is 27.211386245988 eV.
 - The reference is untapered by default. Set, for example,
   `taper: {width: 1.0, radii: {6: 3.0, 8: 3.5}}` inside the mapping to switch
   offsite blocks smoothly to zero over the last `width` before the sum of
@@ -666,9 +674,21 @@ training subset before the first forward.
   Select complete shells. The graph, head and checkpoint must agree.
 - For inference pack with `reference_only: true` as well, then run the
   checkpoint in test mode on the geometry-only dataset. Keep labelled and
-  unlabelled batches separate. Distributed test export uses one graph per
-  batch to restore dataset order and remove sampler padding. When requesting
-  reciprocal output without overlap derivatives, `dSK` is `None`.
+  unlabelled batches separate. Distributed tests count each graph once in
+  both metrics and exports, even if a sampler pads the final batch.
+- Reference band tests use one crystal per batch. In `prediction_band_energy.npy`,
+  each crystal's spin-up rows precede its spin-down rows. Slice crystal `i`
+  using `offsets[i]:offsets[i+1]` from `prediction_band_offsets.npy`. Its
+  k-points are row `i` of `prediction_k_vecs.npy`.
+- The head computes one indirect `band_gap` per crystal using neutral valence
+  across both spins before band windowing. If the occupied or empty edge is
+  unavailable, the gap is NaN and `band_gap_valid` is false. Band export
+  still works. Requesting a loss or metric for that gap raises an error.
+- For reciprocal batches with different basis sizes, `orbital_counts` and
+  `band_counts` give the unpadded dimensions per crystal. The head stacks all
+  spin-up crystals before all spin-down crystals in `HK` and `wavefunction`.
+  `SK` and `dSK` are shared across spins. Without overlap derivatives, `dSK`
+  is `None`.
 - Tabulated H0 and Sg carry no position derivatives. Computing physical forces
   or couplings also requires the geometry response of the reference and basis.
 

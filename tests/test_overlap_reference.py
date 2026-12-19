@@ -146,6 +146,33 @@ def test_distributed_unpadded_partitions_and_separate_fp64_reductions(monkeypatc
     assert not terms
 
 
+def test_checkpoint_restores_residual_unit_independently_of_coefficient():
+    ref = OverlapReference(mode="fixed", coefficient=1., unit="Hartree", residual_unit="eV")
+    state = ref.state_dict()
+    restored = OverlapReference()
+    restored.load_state_dict(state)
+    assert restored.unit == "Hartree" and restored.residual_unit == "eV"
+    assert restored.residual_scale(graph(unit="Hartree")) == pytest.approx(1 / HARTREE_TO_EV)
+    state["_extra_state"].pop("residual_unit")
+    legacy = OverlapReference(residual_unit="eV")
+    legacy.load_state_dict(state)
+    assert legacy.residual_unit == "eV"
+    with pytest.raises(ValueError, match="unit"):
+        OverlapReference(residual_unit="Ry")
+
+
+def test_periodic_images_checked_against_each_batched_cell():
+    a, b = graph(), graph()
+    a.cell = 3.5 * torch.eye(3)[None]
+    b.cell = 7. * torch.eye(3)[None]
+    b.nbr_shift *= 2.
+    ref = OverlapReference(mode="fixed", coefficient=0.)
+    ref.blocks(Batch.from_data_list([a, b]))
+    b.nbr_shift /= 2.  # still pairwise opposite, but matches the wrong cell
+    with pytest.raises(ValueError, match="nbr_shift"):
+        ref.blocks(Batch.from_data_list([a, b]))
+
+
 def test_units_convert_per_structure_but_batches_require_one_unit():
     a, b = graph(c=.25, unit="Hartree"), graph(c=.25 * HARTREE_TO_EV)
     assert OverlapReference(unit="Hartree").fit([a, b]) == pytest.approx(.25, abs=1e-14)

@@ -235,7 +235,12 @@ def _read_fresh(read_openmx, path):
     # The native reader can exit successfully without writing HS.json. A fresh
     # directory prevents a stale result (including the SCF target) being used.
     with TemporaryDirectory(prefix="read_openmx-") as work:
-        return run_read_openmx(Path(read_openmx).resolve(), path.resolve(), Path(work))
+        payload = run_read_openmx(Path(read_openmx).resolve(), path.resolve(), Path(work))
+    if "cell" not in payload:
+        raise ConfigError(
+            f"Missing cell in HS.json for '{path}'. Rebuild read_openmx to verify the lattice in Bohr."
+        )
+    return payload
 
 
 def _pack_graph_for_root(root: Path, config, mode: str, read_openmx, nao_max: int, *, dry_run=False):

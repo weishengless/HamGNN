@@ -133,9 +133,11 @@ By default, `spin_length` and `spin_vec` come from the OpenMX `.out` file (confi
 ## Independent collinear reference
 
 See the [model configuration and fit](../../../README.md#independent-collinear-openmx-reference).
-Build the reader from the accompanying source to reject short reads through
-the end of the H and S blocks. Point `graph_data.read_openmx` at this executable.
-The prebuilt binary is unchanged.
+Build the reader from the accompanying source and point `graph_data.read_openmx`
+at this executable. The independent CLI requires the full direct lattice in
+`HS.json`, which the older prebuilt binary omits. The rebuilt reader rejects
+short reads through H and S. For non-collinear files it also requires complete
+angular momentum blocks through `OLP_L`.
 
 ```bash
 cc -std=c99 -O2 DFT_interfaces/openmx/openmx_postprocess/read_openmx.c -o ./read_openmx_checked
@@ -178,11 +180,18 @@ graph = build_collinear_graph(
 
 For labelled data the two files must have the same atom and directed edge
 order, including lattice images, inverse indices and Cartesian translations.
+Each file's `cell` must contain three row vectors in Bohr matching the full
+`.dat` lattice, including directions with no periodic neighbors. Direct Python
+calls with an older custom payload missing `cell` issue a warning and check
+only the available translations. Supply `cell` to verify all three vectors.
+
 The packer checks positions, orbital counts, ordered basis slots, the standard
-`s/p/d/f` PAO declarations when present, and Hermiticity of H0 and Sg.
+`s/p/d/f` PAO declarations when present, and Hermiticity of H0, Sg and both
+SCF spin Hamiltonians and their physical overlap.
 It accepts repeated atom pairs in different images and isolated structures.
 It rejects a missing reference, file aliases and exact copies of either
-full SCF spin channel. Dry runs check file selection without running the reader.
+full SCF spin channel at the graph's float32 storage precision. Dry runs check
+file selection without running the reader.
 
 Native `HS.json` omits chemical identities, PAO names and calculation history.
 Keep the input and provenance for each calculation and ensure identical species,

@@ -208,8 +208,9 @@ def _finalize_collinear(head, data, sites, bonds, inv, envelope=None):
     reference = getattr(head, "overlap_reference", None)
     if reference is not None:
         on, off = reference.blocks(data, envelope=envelope)
-        sites = sites + on.to(sites)
-        bonds = bonds + off.to(bonds)
+        scale = reference.residual_scale(data)
+        sites = sites * scale + on.to(sites)
+        bonds = bonds * scale + off.to(bonds)
     return sites, bonds
 
 

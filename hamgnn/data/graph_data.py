@@ -238,6 +238,31 @@ class NPZGraphDataset(Dataset):
 
         return data
 
+def _validated_split_indices(splits, dataset_length):
+    """Reject aliases and overlap before any split can preload a graph."""
+    seen = set()
+    result = []
+    for key in ("train_idx", "val_idx", "test_idx"):
+        if key not in splits:
+            raise ValueError(f"split file is missing {key}")
+        indices = np.asarray(splits[key])
+        # Older save_split files store empty Python lists as float64 arrays.
+        if indices.ndim != 1 or (indices.dtype.kind not in "iu" and
+                                 not (indices.size == 0 and indices.dtype.kind == "f")):
+            raise ValueError(f"{key} must be a one-dimensional integer array")
+        if np.any(indices < 0) or np.any(indices >= dataset_length):
+            raise ValueError(f"{key} entries must satisfy 0 <= index < {dataset_length}")
+        rows = indices.tolist()
+        unique = set(rows)
+        if len(unique) != len(rows):
+            raise ValueError(f"{key} contains duplicate indices")
+        if not seen.isdisjoint(unique):
+            raise ValueError("train, validation and test indices must be disjoint")
+        seen.update(unique)
+        result.append(rows)
+    return tuple(result)
+
+
 class _IndexedTestGraphs(Dataset):
     """Mark the original row before Lightning distributes and pads the split."""
     def __init__(self, graphs):
@@ -437,10 +462,13 @@ class graph_data_module(pl.LightningDataModule):
             # Load or create dataset splits
             if self.split_file is not None and os.path.exists(self.split_file):
                 print(f"Load the split index from {self.split_file}")
-                split_data = np.load(self.split_file)
-                train_indices = split_data["train_idx"].tolist()
-                val_indices = split_data["val_idx"].tolist()
-                test_indices = split_data["test_idx"].tolist()
+                split_data = np.load(self.split_file, allow_pickle=False)
+                if not isinstance(split_data, np.lib.npyio.NpzFile):
+                    raise ValueError("split file must be a .npz archive")
+                with split_data:
+                    train_indices, val_indices, test_indices = _validated_split_indices(
+                        split_data, dataset_length
+                    )
             else:
                 print("Create a new dataset split")
                 # Create a random index
@@ -598,11 +626,14 @@ class graph_data_module(pl.LightningDataModule):
         dataset = self.test_data
         trainer = getattr(self, "trainer", None)
         output = getattr(getattr(trainer, "lightning_module", None), "output_module", None)
-        if getattr(output, "overlap_reference", None) is not None and trainer.world_size > 1:
-            # H and band arrays have variable lengths. Keep complete structures
-            # together when undoing the distributed sampler's interleaving.
-            dataset = _IndexedTestGraphs(dataset)
-            loader_kwargs["batch_size"] = 1
+        if getattr(output, "overlap_reference", None) is not None:
+            distributed = trainer.world_size > 1
+            if distributed:
+                dataset = _IndexedTestGraphs(dataset)
+            # The head returns all up bands, then all down bands, per batch.
+            # One crystal keeps both spins adjacent even for unequal band counts.
+            if distributed or getattr(output, "calculate_band_energy", False):
+                loader_kwargs["batch_size"] = 1
         return DataLoader(dataset, **loader_kwargs)
         
     def save_split(self, split_file):

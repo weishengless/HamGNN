@@ -19,6 +19,15 @@ import argparse
 import yaml
 import torch
 
+def _joint_band_edges(spin_bands, valences):
+    """Neutral filling across both spins at each k, before any plotting shift."""
+    occupied = int(np.sum(valences))
+    energies = np.sort(np.concatenate(spin_bands, axis=0), axis=0)
+    if np.any(valences <= 0) or not 0 < occupied < len(energies):
+        return None
+    return energies[occupied - 1].max(), energies[occupied].min()
+
+
 def main():
     parser = argparse.ArgumentParser(description='band calculation')
     parser.add_argument('--config', default='band_cal.yaml', type=str, metavar='N')
@@ -358,6 +367,7 @@ def main():
             natoms = len(struct)
             
             dtype = np.complex128 if independent else np.complex64
+            spin_bands = []
             for ispin in range(2):
                 eigen = []
                 for ik in range(len(k_vec)):            
@@ -407,17 +417,30 @@ def main():
                     orbital_energies = orbital_energies.squeeze(0)
                     eigen.append(orbital_energies.cpu().numpy())
 
-                eigen = np.asarray(eigen).T * (scale if independent else au2ev)
+                spin_bands.append(np.asarray(eigen).T * (scale if independent else au2ev))
 
-                # plot fermi line    
-                num_electrons = np.sum(num_val[species])
-                max_val = np.max(eigen[math.ceil(num_electrons/2)-1])
-                min_con = np.min(eigen[math.ceil(num_electrons/2)])
+            # Keep the raw energy zero in independent mode and use one occupied
+            # subspace for both spins. A full basis still has a valid spectrum.
+            center = 0.
+            if independent:
+                edges = _joint_band_edges(spin_bands, num_val[species])
+                if edges is None:
+                    center = None
+                    print("Joint band gap unavailable (missing filling or band edge)")
+                else:
+                    center, min_con = edges
+                    print(f"Joint valence maximum = {center} eV")
+                    print(f"Joint band gap = {min_con - center} eV")
+
+            for ispin, eigen in enumerate(spin_bands):
                 if not independent:
+                    num_electrons = np.sum(num_val[species])
+                    max_val = np.max(eigen[math.ceil(num_electrons/2)-1])
+                    min_con = np.min(eigen[math.ceil(num_electrons/2)])
                     eigen = eigen - max_val
-                print(f'band info for spin No.{ispin}')
-                print(f"max_val = {max_val} eV")
-                print(f"band gap = {min_con - max_val} eV")
+                    print(f'band info for spin No.{ispin}')
+                    print(f"max_val = {max_val} eV")
+                    print(f"band gap = {min_con - max_val} eV")
 
                 if nk > 1:
                     # plotting of band structure
@@ -436,17 +459,19 @@ def main():
                     # plot bands
                     for n in range(norbs):
                         ax.plot(k_dist, eigen[n])
-                    ax.plot(k_dist, nk*[0.0], linestyle='--')
+                    if center is not None:
+                        ax.axhline(center, linestyle='--')
 
                     # put title
                     ax.set_title("Band structure")
                     ax.set_xlabel("Path in k-space")
                     ax.set_ylabel("Band energy (eV)")
-                    center = max_val if independent else 0.
-                    ax.set_ylim(center - 3, center + 3)
+                    if center is not None:
+                        ax.set_ylim(center - 3, center + 3)
                     # make an PDF figure of a plot
                     fig.tight_layout()
-                    plt.savefig(os.path.join(save_dir, f'band_spin{ispin}_{idx+1}.png'))#保存图片
+                    fig.savefig(os.path.join(save_dir, f'band_spin{ispin}_{idx+1}.png'))
+                    plt.close(fig)
                     print('Done.\n')
 
                 # Export energy band data
@@ -462,11 +487,10 @@ def main():
                     text_file.write("%f  " % k_node[ik])
                 text_file.write("\n")
 
-                node_index = node_index[1:]
                 for nb in range(len(eigen)):
                     for ik in range(nk):
                         text_file.write("%f    %f\n" % (k_dist[ik], eigen[nb,ik]))
-                        if ik in node_index[:-1]:
+                        if ik in node_index[1:-1]:
                             text_file.write('\n')
                             text_file.write("%f    %f\n" % (k_dist[ik], eigen[nb,ik]))       
                     text_file.write('\n')

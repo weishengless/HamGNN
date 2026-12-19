@@ -51,6 +51,7 @@ def payload(reference=False):
 
     channels = [2.] if reference else [3., 4.]
     return dict(
+        cell=[[4, 1, 0], [0, 5, 0], [0, 0, 6]],
         pos=[[0, 0, 0], [1, 0, 0]], edge_index=[[0, 1, 0, 1], [1, 0, 1, 0]],
         inv_edge_idx=[1, 0, 3, 2],
         cell_shift=[[0, 0, 0], [0, 0, 0], [1, 0, 0], [-1, 0, 0]],
@@ -137,29 +138,71 @@ def test_zero_overlap_from_incomplete_read(name):
     build_collinear_graph(DAT, STD, scf, BASIS, 14)
 
 
+@pytest.mark.parametrize("name,spin", [
+    ("Hon", 0), ("Hon", 1), ("Hoff", 0), ("Hoff", 1), ("Son", None), ("Soff", None),
+])
+def test_reject_asymmetric_physical_blocks(name, spin):
+    scf = payload()
+    blocks = scf[name] if spin is None else scf[name][spin]
+    blocks[0][1 if name.endswith("on") else 0] = .8
+    with pytest.raises(ConfigError, match=f"SCF {name}.*Hermitian"):
+        build_collinear_graph(DAT, STD, scf, BASIS, 14, h0_payload=payload(True), independent_reference=True)
+    # Strict checks only apply to the new mode.
+    build_collinear_graph(DAT, STD, scf, BASIS, 14)
+
+
+@pytest.mark.parametrize("source", ["H0", "SCF"])
+def test_lattice_axis_without_periodic_images(source):
+    scf, geometry = payload(), payload(True)
+    selected = geometry if source == "H0" else scf
+    # No stored image samples the vacuum axis. The translations still agree.
+    selected["cell"][2][2] = 20
+    with pytest.raises(ConfigError, match="lattice"):
+        build_collinear_graph(DAT, STD, scf, BASIS, 14, h0_payload=geometry, independent_reference=True)
+    # Direct Python callers with old reader payloads retain a warned fallback.
+    del selected["cell"]
+    with pytest.warns(RuntimeWarning, match=f"{source} payload has no cell"):
+        build_collinear_graph(DAT, STD, scf, BASIS, 14, h0_payload=geometry, independent_reference=True)
+
+
 def test_native_reader_requires_complete_hamiltonian_and_overlap(tmp_path):
     compiler = shutil.which("cc")
     if compiler is None:
         pytest.skip("A C compiler is required to test read_openmx")
     source = Path(__file__).resolve().parents[1] / "DFT_interfaces/openmx/openmx_postprocess/read_openmx.c"
     reader, path = tmp_path / "read_openmx", tmp_path / "overlap.scfout"
-    subprocess.run([compiler, source, "-o", reader], check=True)
+    subprocess.run([compiler, "-std=c99", "-O2", source, "-o", reader], check=True)
     # OpenMX v3, one atom, one s orbital, no periodic neighbors. Stop after S.
     for endian in ("<", ">"):
-        record = (
-            struct.pack(endian + "7i", 1, 12, 1, 0, 0, 0, 1)
-            + bytes(4 * 8 + 4 * 4)  # atv and atv_ijk
+        geometry = (
+            bytes(4 * 8 + 4 * 4)  # atv and atv_ijk
             + struct.pack(endian + "4i", 1, 0, 1, 0)  # orbitals, FNAN, natn, ncn
-            + bytes((12 + 12 + 4) * 8)  # tv, rtv, Gxyz
+            + struct.pack(endian + "12d", 0, 4, 1, 0, 0, 0, 5, 0, 0, 0, 0, 6)
+            + bytes((12 + 4) * 8)  # rtv, Gxyz
+        )
+        record = (
+            struct.pack(endian + "7i", 1, 12, 1, 0, 0, 0, 1) + geometry
             + struct.pack(endian + "2d", -0.125, 1.)
         )
         path.write_bytes(record)
         hs = cli._read_fresh(reader, path)
         assert hs["Hon"] == [[[-0.125]]] and hs["Son"] == [[1.]]
+        assert hs["cell"] == [[4, 1, 0], [0, 5, 0], [0, 0, 6]]
         for end in (5, 30, -9, -1):
             path.write_bytes(record[:end])
             with pytest.raises(ConfigError, match="Short read in SCFOUT"):
                 cli._read_fresh(reader, path)
+
+        # Noncollinear records require the angular momentum block after D_OLP.
+        nc = (struct.pack(endian + "7i", 1, 15, 1, 0, 0, 0, 1) + geometry
+              + struct.pack(endian + "8d", *([0.] * 7), 1.))  # H, iH, S
+        tail = struct.pack(endian + "6d", 0., 0., 0., .9, .8, .7)
+        for end in (0, 23, 40, 47):
+            path.write_bytes(nc + tail[:end])
+            with pytest.raises(ConfigError, match="Short read in SCFOUT"):
+                cli._read_fresh(reader, path)
+        path.write_bytes(nc + tail)
+        assert cli._read_fresh(reader, path)["Lon"] == [[[.9, .8, .7]]]
 
 
 def test_legacy_fallback_is_unmarked_and_opt_in_rejects_copies():
@@ -173,6 +216,12 @@ def test_legacy_fallback_is_unmarked_and_opt_in_rejects_copies():
     copied["Hoff"].pop()
     with pytest.raises(ConfigError, match="duplicates"):
         pack(copied)
+    # The tiny difference vanishes in the saved float32 tensors.
+    copied["Hon"][0][0][0] += 1e-10
+    with pytest.raises(ConfigError, match="duplicates"):
+        pack(copied)
+    copied["Hon"][0][0][0] += 1e-5
+    pack(copied)
     with pytest.raises(ConfigError, match="initial"):
         pack(payload(True), spin_length=[0., 0.], spin_vec=[[0., 0., 0.]] * 2)
 
@@ -252,6 +301,13 @@ def test_cli_label_free_and_isolated_reader(tmp_path):
     with np.load(tmp_path / "graph_data.npz", allow_pickle=True) as data:
         g = data["graph"].item()[0]
     assert "Hon" not in g and g.h0_independent
+
+    old_reader = payload(True)
+    del old_reader["cell"]
+    h0.write_text(json.dumps(old_reader))
+    with pytest.raises(ConfigError, match="Missing cell.*Rebuild read_openmx"):
+        cli._pack_graph_for_root(tmp_path, config, "collinear", reader, 14)
+    h0.write_text(json.dumps(payload(True)))
 
     settings["reference_only"] = False
     (tmp_path / "openmx.std").write_text(STD)

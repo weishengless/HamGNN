@@ -16,6 +16,7 @@ from hamgnn.main import build_hamgnn_model
 from hamgnn.models.Model import Model
 from hamgnn.models.continuous_collinear import collinear_blocks, prepare_graphs
 from hamgnn.models.hamgnn_output import HamGNNPlusPlusOut
+from hamgnn.models.overlap_reference import HARTREE_TO_EV
 
 
 CHANNELS = o3.Irreps(config_default_representation_nets["HamGNN_pre"]["irreps_node_features"])
@@ -87,6 +88,34 @@ def test_opt_in_only_and_batched_label_free_reconstruction():
     for crystal in y.reshape(2, 6, 2, 13, 13):
         torch.testing.assert_close(crystal, crystal[inv].transpose(-1, -2))
     assert not torch.equal(y, pair.hamiltonian)
+
+
+@torch.no_grad()
+def test_nonzero_residual_converts_with_graph_units_on_both_paths():
+    torch.manual_seed(219)
+    saved = head(dict(mode="fixed", coefficient=.25, unit="eV")).state_dict()
+    model = head(dict(mode="fit", residual_unit="eV"))
+    model.load_state_dict(saved)
+    assert model.overlap_reference.residual_unit == "Hartree"
+    ha, ev = example(labels=False), example(labels=False)
+    ev.reference_unit = "eV"
+    ev.Hon0 *= HARTREE_TO_EV
+    ev.Hoff0 *= HARTREE_TO_EV
+    x = features(ha)
+
+    def predictions(graph):
+        batch = Batch.from_data_list([graph])
+        pairs = prepare_graphs(batch, torch.arange(4), torch.full((2,), 2.), 4., 1.)
+        continuous = collinear_blocks(model, pairs, x, torch.tensor([1., -1.]))
+        native = model(batch, x)["hamiltonian"]
+        return native, continuous
+
+    on, off = model.overlap_reference.blocks(ha)
+    baseline = torch.cat((on, off)).expand(-1, 2, -1)
+    for in_ha, in_ev in zip(predictions(ha), predictions(ev)):
+        assert not torch.allclose(in_ha[:2], baseline[:2])
+        assert not torch.allclose(in_ha[2:], baseline[2:])
+        torch.testing.assert_close(in_ev, in_ha * HARTREE_TO_EV, atol=2e-5, rtol=2e-5)
 
 
 def test_physical_bands_inference_and_reciprocal_export():
@@ -222,7 +251,6 @@ output_nets:
 
 def test_band_cli_reads_physical_h_and_unlabelled_geometry(tmp_path, monkeypatch):
     from DFT_interfaces.openmx import band_cal
-    from hamgnn.models.overlap_reference import HARTREE_TO_EV
 
     data = example()
     physical = torch.cat([data.Hon, data.Hoff]).numpy()

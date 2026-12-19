@@ -174,9 +174,46 @@ class Model(pl.LightningModule):
 
         return merged_outputs
 
+    @staticmethod
+    def _criterion_inputs(batch, predictions, spec):
+        """Use only physical entries for losses, metrics and labelled exports."""
+        def select(source, name):
+            name = name.lower()
+            if name == "band_gap" and "band_gap_valid" in source and not source["band_gap_valid"].all():
+                raise ValueError("band_gap requires an occupied and an empty band for every structure")
+            value = source[name]
+            if name == "wavefunction" and "band_counts" in predictions and value.ndim == 4:
+                # [all spin-up crystals, all spin-down crystals] x k x band x orbital
+                bands = predictions["band_counts"].repeat(2)
+                orbitals = predictions["orbital_counts"].repeat(2)
+                active_bands = torch.arange(value.size(2), device=value.device) < bands[:, None]
+                active_orbitals = torch.arange(value.size(3), device=value.device) < orbitals[:, None]
+                mask = active_bands[:, None, :, None] & active_orbitals[:, None, None, :]
+                return value.masked_select(mask)
+            return value
+
+        pred = select(predictions, spec["prediction"])
+        return (pred, select(batch, spec["target"])) if "target" in spec else (pred,)
+
+    def _labelled_arrays(self, batch, predictions):
+        outputs, targets = {}, {}
+        for spec in self.losses:
+            if "target" in spec:
+                pred, target = self._criterion_inputs(batch, predictions, spec)
+                outputs[spec["prediction"]] = pred.detach().cpu().numpy()
+                targets[spec["target"]] = target.detach().cpu().numpy()
+        return outputs, targets
+
+    def _epoch_metric(self, name, value, row_metrics):
+        """Defer distributed reference test logs until sampler copies are removed."""
+        if row_metrics is None:
+            self.log(name, value, on_step=False, on_epoch=True, sync_dist=self._use_sync_dist())
+        else:
+            row_metrics.append((name, float(value.detach()) if torch.is_tensor(value) else value))
+
     def calculate_loss(self, batch: Dict[str, torch.Tensor], 
                        predictions: Dict[str, torch.Tensor], 
-                       mode: str) -> torch.Tensor:
+                       mode: str, *, row_metrics=None) -> torch.Tensor:
         """
         Calculate the total loss by summing weighted individual loss components.
         
@@ -199,31 +236,20 @@ class Model(pl.LightningModule):
         for loss_dict in self.losses:
             loss_fn = loss_dict["metric"]
             
+            component_loss = loss_fn(*self._criterion_inputs(batch, predictions, loss_dict))
             if "target" in loss_dict:
-                prediction = predictions[loss_dict["prediction"].lower()]
-                target = batch[loss_dict["target"].lower()]
-                component_loss = loss_fn(prediction, target)
-                
                 # Apply sparsity correction if available and applicable
                 if ('sparsity_ratio' in predictions and 
                     loss_dict["prediction"].lower() in ['hamiltonian', 'hamiltonian_real', 'hamiltonian_imag']):
                     sparsity_ratio = predictions['sparsity_ratio']
                     component_loss = component_loss * sparsity_ratio
-            else:
-                component_loss = loss_fn(predictions[loss_dict["prediction"].lower()])
                 
             # Weight and add the loss component
             total_loss += loss_dict["loss_weight"] * component_loss
             
             # Log the individual loss component
             loss_name = getattr(loss_fn, "name", type(loss_fn).__name__.split(".")[-1])
-            self.log(
-                f"{mode}/{loss_name}_{loss_dict['prediction']}",
-                component_loss,
-                on_step=False,
-                on_epoch=True,
-                sync_dist=self._use_sync_dist(),
-            )
+            self._epoch_metric(f"{mode}/{loss_name}_{loss_dict['prediction']}", component_loss, row_metrics)
             
         return total_loss
 
@@ -298,11 +324,7 @@ class Model(pl.LightningModule):
         self.log_metrics(batch, predictions, 'validation')
         
         # Collect outputs for epoch-end processing
-        outputs_pred, outputs_target = {}, {}
-        for loss_dict in self.losses:
-            if "target" in loss_dict:
-                outputs_pred[loss_dict["prediction"]] = predictions[loss_dict["prediction"].lower()].detach().cpu().numpy()
-                outputs_target[loss_dict["target"]] = batch[loss_dict["target"].lower()].detach().cpu().numpy()
+        outputs_pred, outputs_target = self._labelled_arrays(batch, predictions)
                 
         step_output = {'pred': outputs_pred, 'target': outputs_target}
         self.validation_step_outputs.append(step_output)
@@ -363,34 +385,35 @@ class Model(pl.LightningModule):
             self._collect_test_output(batch, step_output)
             return step_output
 
-        test_loss = self.calculate_loss(batch, predictions, 'test')
-        self.log(
-            "test/total_loss",
-            test_loss,
-            on_step=False,
-            on_epoch=True,
-            sync_dist=self._use_sync_dist(),
-        )
-        self.log_metrics(batch, predictions, "test")
+        row_metrics = [] if hasattr(batch, "hamgnn_export_row") else None
+        test_loss = self.calculate_loss(batch, predictions, 'test', row_metrics=row_metrics)
+        self._epoch_metric("test/total_loss", test_loss, row_metrics)
+        self.log_metrics(batch, predictions, "test", row_metrics=row_metrics)
         
         # Collect outputs for epoch-end processing
-        outputs_pred, outputs_target = {}, {}
-        for loss_dict in self.losses:
-            if "target" in loss_dict:
-                outputs_pred[loss_dict["prediction"]] = predictions[loss_dict["prediction"].lower()].detach().cpu().numpy()  
-                outputs_target[loss_dict["target"]] = batch[loss_dict["target"].lower()].detach().cpu().numpy()
+        outputs_pred, outputs_target = self._labelled_arrays(batch, predictions)
                 
         step_output = {
             'pred': outputs_pred,
             'target': outputs_target,
             'processed_values': processed_values
         }
+        if row_metrics is not None:
+            step_output["metrics"] = row_metrics
         self._collect_test_output(batch, step_output)
         return step_output
 
     def _collect_test_output(self, batch, output):
         if hasattr(batch, "hamgnn_export_row"):
             output["row"] = int(batch.hamgnn_export_row.item())
+            output["local_step"] = len(self.test_step_outputs)
+        if getattr(self.output_module, "overlap_reference", None) is not None:
+            bands = next((v for k, v in output["pred"].items() if k.lower() == "band_energy"), None)
+            if bands is not None:
+                if batch.k_vecs.shape[0] != 1:
+                    raise ValueError("reference band export requires one structure per test batch")
+                output["k_vecs"] = batch.k_vecs[0].detach().cpu().numpy()
+                output["band_rows"] = len(bands)
         self.test_step_outputs.append(output)
 
     def on_test_epoch_start(self) -> None:
@@ -401,21 +424,44 @@ class Model(pl.LightningModule):
         try:
             test_step_outputs = self._gather_step_outputs(list(self.test_step_outputs))
 
-            if not self._is_global_zero() or not test_step_outputs:
+            if not test_step_outputs:
                 return
 
             if "row" in test_step_outputs[0]:
-                # Gathered lists are rank-major and may include sampler padding.
-                by_row = {step["row"]: step for step in test_step_outputs}
+                # Undo rank-major gathering. The distributed sampler pads the
+                # last step, so keep the first sample even with random k-points.
+                by_row = {}
+                for step in sorted(test_step_outputs, key=lambda item: item["local_step"]):
+                    by_row.setdefault(step["row"], step)
                 test_step_outputs = [by_row[i] for i in sorted(by_row)]
+
+                # Every rank now holds the same unique structures. Avoid another
+                # collective and give each real test row one vote.
+                metrics = {}
+                for step in test_step_outputs:
+                    for name, value in step.get("metrics", ()):
+                        metrics.setdefault(name, []).append(value)
+                for name, values in metrics.items():
+                    self.log(name, float(np.mean(values)), on_step=False, on_epoch=True,
+                             batch_size=1, sync_dist=False)
+
+            geometry_only = test_step_outputs[0]["target"] is None
+            if any((step["target"] is None) != geometry_only for step in test_step_outputs):
+                raise ValueError("cannot mix labelled and geometry-only test batches")
+            if not self._is_global_zero():
+                return
 
             # Create output directory if it doesn't exist
             log_dir = self.trainer.logger.log_dir
             os.makedirs(log_dir, exist_ok=True)
         
-            if any(step["target"] is None for step in test_step_outputs):
-                if not all(step["target"] is None for step in test_step_outputs):
-                    raise ValueError("cannot mix labelled and geometry-only test batches")
+            if "band_rows" in test_step_outputs[0]:
+                offsets = np.cumsum([0] + [step["band_rows"] for step in test_step_outputs], dtype=np.int64)
+                k_vecs = np.stack([step["k_vecs"] for step in test_step_outputs])
+                np.save(os.path.join(log_dir, "prediction_band_offsets.npy"), offsets)
+                np.save(os.path.join(log_dir, "prediction_k_vecs.npy"), k_vecs)
+
+            if geometry_only:
                 for name in test_step_outputs[0]["pred"]:
                     values = np.concatenate([step["pred"][name] for step in test_step_outputs])
                     np.save(os.path.join(log_dir, f"prediction_{name}.npy"), values)
@@ -461,7 +507,7 @@ class Model(pl.LightningModule):
 
     def log_metrics(self, batch: Dict[str, torch.Tensor], 
                    predictions: Dict[str, torch.Tensor], 
-                   mode: str) -> None:
+                   mode: str, *, row_metrics=None) -> None:
         """
         Log evaluation metrics for the current batch.
         
@@ -477,24 +523,13 @@ class Model(pl.LightningModule):
         for metric_dict in self.metrics:
             metric_fn = metric_dict["metric"]
             
-            if "target" in metric_dict:
-                prediction = predictions[metric_dict["prediction"].lower()]
-                target = batch[metric_dict["target"].lower()]
-                metric_value = metric_fn(prediction, target).detach().item()
-            else:
-                metric_value = metric_fn(predictions[metric_dict["prediction"].lower()]).detach().item()
+            metric_value = metric_fn(*self._criterion_inputs(batch, predictions, metric_dict)).detach().item()
                 
             # Get metric name
             metric_name = getattr(metric_fn, "name", type(metric_fn).__name__.split(".")[-1])
             
             # Log the metric
-            self.log(
-                f"{mode}/{metric_name}_{metric_dict['prediction']}",
-                metric_value,
-                on_step=False,
-                on_epoch=True,
-                sync_dist=self._use_sync_dist(),
-            )
+            self._epoch_metric(f"{mode}/{metric_name}_{metric_dict['prediction']}", metric_value, row_metrics)
 
     def configure_optimizers(self) -> tuple[list[optim.Optimizer], list[Dict]]:
         """

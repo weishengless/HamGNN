@@ -123,7 +123,7 @@ def main():
     initial = HamGNNConvE3(config), HamGNNPlusPlusOut(
         irreps, irreps, nao_max=14, ham_only=True, soc_switch=False, spin_constrained=True,
         collinear_spin=True, calculate_sparsity=False, zero_point_shift=False,
-        overlap_reference={"mode": "fit", "unit": "eV"})
+        overlap_reference={"mode": "fit", "unit": "eV", "residual_unit": "eV"})
 
     print(f"Synthetic chain, seed {SEED}, {STEPS} full-batch Adam steps, lr={LR}")
     print("method     c (eV)  RMSE (eV)  gap MAE (eV)  edge overlap")

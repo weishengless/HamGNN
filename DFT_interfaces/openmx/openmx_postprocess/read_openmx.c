@@ -694,8 +694,9 @@ void Input(FILE *fp)
 		}
 	}
 
-	/* Some collinear files end immediately after H and S. */
-	required = 0;
+	/* Collinear files may end after S. Noncollinear packing consumes
+	   OLP_L, so both it and the preceding D_OLP must be complete. */
+	required = (SpinP_switch == 3);
 
 	// Added by Yang Zhong
 	// D_OLP
@@ -733,6 +734,8 @@ void Input(FILE *fp)
 			}
 		}
 	}
+
+	required = 0;
 
 	/****************************************************
 			   Density matrix: DM and iDM
@@ -851,6 +854,15 @@ int main(int argc, char *argv[])
 		return 0;
 	}
 	fprintf(fp_json, "{\n");
+
+	/* Direct lattice in Bohr, including axes with no neighbor images. */
+	fprintf(fp_json, "\"cell\": [");
+	for (i = 1; i <= 3; i++)
+	{
+		fprintf(fp_json, "%s[%.17g,%.17g,%.17g]", i == 1 ? "" : ",",
+				tv[i][1], tv[i][2], tv[i][3]);
+	}
+	fprintf(fp_json, "],\n");
 
 	/*打印edge_index*/
 	fprintf(fp_json, "\"edge_index\": [[");

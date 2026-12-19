@@ -1731,8 +1731,55 @@ class HamGNNPlusPlusOut(nn.Module):
             symmetrized_hamiltonians = torch.cat(symmetrized_hamiltonians, dim=0)
             return band_energies, wavefunctions, band_gaps, symmetrized_hamiltonians
 
-    def calculate_band_energies(self, onsite_hamiltonian, offsite_hamiltonian, crystal_data, 
-                                export_reciprocal_values=False):
+    @staticmethod
+    def _stack_reciprocal(values):
+        """Pad [k, band, orbital] or [k, orbital, orbital, ...] only after solving."""
+        rows = max(x.size(1) for x in values)
+        cols = max(x.size(2) for x in values)
+        padded = []
+        for x in values:
+            if x.shape[1:3] != (rows, cols):
+                pad = (0, 0) * (x.ndim - 3) + (0, cols - x.size(2), 0, rows - x.size(1))
+                x = nn.functional.pad(x, pad)
+            padded.append(x)
+        return torch.stack(padded)
+
+    def _reference_spectra(self, onsite, offsite, data):
+        """Solve both spin channels before assigning neutral joint occupations.
+
+        Energies and wavefunctions are spin-major. Gap and valid lengths are
+        per crystal. Use the full eigenvalues even if a band window is exported.
+        """
+        full = [[], []]
+        up, down = [
+            self.calculate_band_energies(
+                onsite[:, spin], offsite[:, spin], data, self.export_reciprocal_values,
+                _full_spectra=full[spin],
+            ) for spin in range(2)
+        ]
+        gaps = []
+        for (a, occupied, _), (b, _, _) in zip(*full):
+            if 0 < occupied < a.size(1) + b.size(1):
+                joint = torch.cat((a, b), dim=1).sort(dim=1).values
+                gaps.append(joint[:, occupied].min() - joint[:, occupied - 1].max())
+            else:
+                gaps.append(a.new_full((), float("nan")))
+        gap = torch.stack(gaps)
+        result = dict(
+            band_energy=torch.cat((up[0], down[0])),
+            wavefunction=torch.cat((up[1], down[1])),
+            band_gap=gap, band_gap_valid=torch.isfinite(gap),
+        )
+        if self.export_reciprocal_values:
+            result.update(
+                HK=torch.cat((up[2], down[2])), SK=up[3], dSK=up[4],
+                orbital_counts=data.z.new_tensor([e.size(1) for e, _, _ in full[0]]),
+                band_counts=data.z.new_tensor([n for _, _, n in full[0]]),
+            )
+        return result
+
+    def calculate_band_energies(self, onsite_hamiltonian, offsite_hamiltonian, crystal_data,
+                                export_reciprocal_values=False, *, _full_spectra=None):
         """
         Calculate electronic band structure using Hamiltonian matrices and reference overlap matrices.
 
@@ -1991,13 +2038,23 @@ class HamGNNPlusPlusOut(nn.Module):
             # Transform eigenvectors back to original basis
             eigenvectors = torch.einsum('ijk,ika->iaj', cholesky_conj_transpose_inverse, eigenvectors)
 
-            # Calculate band gap
-            half_filled_band_index = math.ceil(crystal_valence_counts[crystal_idx] / 2)
-            band_gap = (
-                torch.min(eigenvalues[:, half_filled_band_index]) - 
-                torch.max(eigenvalues[:, half_filled_band_index - 1])
-            ).unsqueeze(0)
+            # A single spin spectrum has no known occupation in reference mode.
+            # The half-filled index is only a window center for that case.
+            electrons = int(crystal_valence_counts[crystal_idx])
+            half_filled_band_index = (electrons + 1) // 2
+            if getattr(self, "overlap_reference", None) is None:
+                band_gap = (
+                    torch.min(eigenvalues[:, half_filled_band_index]) -
+                    torch.max(eigenvalues[:, half_filled_band_index - 1])
+                ).unsqueeze(0)
+            else:
+                band_gap = eigenvalues.new_full((1,), float("nan"))
+                if (atom_valence_counts[crystal_data.batch == crystal_idx] == 0).any():
+                    electrons = 0  # Unknown occupation. Retain the full spectrum.
+                if not 0 < electrons < 2 * num_orbitals:
+                    half_filled_band_index = None
             band_gaps.append(band_gap)
+            all_bands = eigenvalues
 
             # Apply band number control if specified
             if self.band_num_control is not None:
@@ -2005,7 +2062,7 @@ class HamGNNPlusPlusOut(nn.Module):
                     # Use pre-calculated band counts
                     eigenvalues = eigenvalues[:, :crystal_band_counts[crystal_idx]]
                     eigenvectors = eigenvectors[:, :crystal_band_counts[crystal_idx], :]
-                else:
+                elif half_filled_band_index is not None:
                     # Calculate band window dynamically
                     if isinstance(self.band_num_control, float):
                         band_window = max(1, int(self.band_num_control * half_filled_band_index))
@@ -2017,6 +2074,9 @@ class HamGNNPlusPlusOut(nn.Module):
                     end_band = half_filled_band_index + band_window
                     eigenvalues = eigenvalues[:, start_band:end_band]
                     eigenvectors = eigenvectors[:, start_band:end_band, :]
+
+            if _full_spectra is not None:
+                _full_spectra.append((all_bands, electrons, eigenvalues.size(1)))
 
             # Normalize wavefunctions if exporting reciprocal values
             if export_reciprocal_values:
@@ -2049,10 +2109,11 @@ class HamGNNPlusPlusOut(nn.Module):
 
         if export_reciprocal_values:
             # Return reciprocal space matrices
-            wavefunctions = torch.stack(wavefunctions, dim=0)
-            hamiltonians_k_space = torch.stack(reciprocal_hamiltonians, dim=0)
-            overlaps_k_space = torch.stack(reciprocal_overlaps, dim=0)
-            overlap_derivatives_k_space = torch.stack(reciprocal_overlap_derivatives, dim=0) if with_derivatives else None
+            stack = self._stack_reciprocal if getattr(self, "overlap_reference", None) is not None else torch.stack
+            wavefunctions = stack(wavefunctions)
+            hamiltonians_k_space = stack(reciprocal_hamiltonians)
+            overlaps_k_space = stack(reciprocal_overlaps)
+            overlap_derivatives_k_space = stack(reciprocal_overlap_derivatives) if with_derivatives else None
             return band_energies, wavefunctions, hamiltonians_k_space, overlaps_k_space, overlap_derivatives_k_space, band_gaps
         else:
             # Flatten wavefunctions and return
@@ -3746,8 +3807,19 @@ class HamGNNPlusPlusOut(nn.Module):
                 # For collinear spin or non-SOC case
                 collinear_hamiltonian = self.concatenate_hamiltonians_by_crystal(data, collinear_onsite, collinear_offsite)
                 has_targets = 'Hon' in data
+                if reference is not None and (has_targets or self.get_nonzero_mask_tensor):
+                    valid = data.reference_orbitals
+                    src, dst = data.edge_index
+                    on_mask = (valid[:, :, None] & valid[:, None, :]).flatten(1)[:, None]
+                    off_mask = (valid[src, :, None] & valid[dst, None, :]).flatten(1)[:, None]
                 if has_targets:
-                    data.hamiltonian = self.concatenate_hamiltonians_by_crystal(data, data.Hon, data.Hoff)
+                    target_on, target_off = data.Hon, data.Hoff
+                    if reference is not None:
+                        # Match the fit mask before reducing losses. Multiplying
+                        # by zero would leave NaN/Inf padding nonfinite.
+                        target_on = target_on.masked_fill(~on_mask, 0.)
+                        target_off = target_off.masked_fill(~off_mask, 0.)
+                    data.hamiltonian = self.concatenate_hamiltonians_by_crystal(data, target_on, target_off)
 
                 # Calculate band structure if requested
                 if self.calculate_band_energy:
@@ -3813,7 +3885,19 @@ class HamGNNPlusPlusOut(nn.Module):
                     data.k_vecs = torch.stack(k_vectors, dim=0)
                     spectral_data.k_vecs = data.k_vecs
 
-                    if self.export_reciprocal_values:
+                    if reference is not None:
+                        spectrum = self._reference_spectra(collinear_onsite, collinear_offsite, spectral_data)
+                        band_energy = spectrum["band_energy"]
+                        wavefunction = spectrum["wavefunction"]
+                        if has_targets:
+                            with torch.no_grad():
+                                target = self._reference_spectra(target_on, target_off, spectral_data)
+                                data.band_energy = target["band_energy"]
+                                data.band_energy_up, data.band_energy_down = data.band_energy.chunk(2)
+                                data.wavefunction = target["wavefunction"]
+                                data.band_gap = target["band_gap"]
+                                data.band_gap_valid = target["band_gap_valid"]
+                    elif self.export_reciprocal_values:
                         # Calculate band structure for both spin channels with reciprocal space matrices
                         band_energy_up, wavefunction_up, HK_up, SK_up, dSK_up, gap_up = self.calculate_band_energies(
                             collinear_onsite[:, 0, :], collinear_offsite[:, 0, :], spectral_data, True
@@ -3840,7 +3924,7 @@ class HamGNNPlusPlusOut(nn.Module):
                         wavefunction = torch.cat([wavefunction_up, wavefunction_down])
                         gap = torch.cat([gap_up, gap_down])
 
-                    if has_targets:
+                    if reference is None and has_targets:
                         with torch.no_grad():
                             data.band_energy_up, data.wavefunction, data.band_gap_up, data.H_sym = self.calculate_band_energies(
                                 data.Hon[:, 0, :], data.Hoff[:, 0, :], spectral_data
@@ -4047,12 +4131,15 @@ class HamGNNPlusPlusOut(nn.Module):
                         'wavefunction': wavefunction
                     }
 
-                    if reference is not None and self.calculate_band_energy and self.export_reciprocal_values:
-                        result.update(HK=HK, SK=SK_up, dSK=dSK_up)
+                    if reference is not None and self.calculate_band_energy:
+                        result.update(spectrum)
 
                     # Add mask tensor if requested
                     if self.get_nonzero_mask_tensor:
-                        mask_all = self.build_column_wise_interaction_masks(data)
+                        if reference is not None:
+                            mask_all = self.concatenate_hamiltonians_by_crystal(data, on_mask, off_mask).expand(-1, 2, -1)
+                        else:
+                            mask_all = self.build_column_wise_interaction_masks(data)
                         result['mask'] = mask_all
             else:
                 # Standard non-magnetic case
