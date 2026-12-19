@@ -128,7 +128,87 @@ Several shortcut scripts are also available in the package directory for other w
 
 The non-collinear variant is documented in [examples/pack-graph-data-noncollinear.example.yml](examples/pack-graph-data-noncollinear.example.yml) and uses `--mode non_collinear`. Mode selection comes from the CLI flag, not from a YAML key.
 
-The `spin_length` and `spin_vec` graph attributes are automatically parsed from the OpenMX `.out` file (configured via `graph_data.out_file_name`). The parser extracts the per-atom Mulliken population summary — for collinear mode the spin vector is `[0, 0, sign(Up − Down)]` and for non-collinear mode the spherical angles `theta`/`phi` are converted to Cartesian unit vectors. When no `.out` file is found, these attributes fall back to zero.
+By default, `spin_length` and `spin_vec` come from the OpenMX `.out` file (configured via `graph_data.out_file_name`). The parser extracts the per-atom Mulliken population summary. In collinear mode the spin vector is `[0, 0, sign(Up − Down)]`. In non-collinear mode the spherical angles `theta`/`phi` are converted to Cartesian unit vectors. When no `.out` file is found, these attributes fall back to zero.
+
+## Independent collinear reference
+
+See the [model configuration and fit](../../../README.md#independent-collinear-openmx-reference).
+Build the reader from the accompanying source and point `graph_data.read_openmx`
+at this executable. The independent CLI requires the full direct lattice in
+`HS.json`, which the older prebuilt binary omits. The rebuilt reader rejects
+short reads through H and S. For non-collinear files it also requires complete
+angular momentum blocks through `OLP_L`.
+
+```bash
+cc -std=c99 -O2 DFT_interfaces/openmx/openmx_postprocess/read_openmx.c -o ./read_openmx_checked
+```
+
+For a collinear OpenMX model without SOC, compute `overlap.scfout` independently
+with `openmx_postprocess` on the same geometry and basis. Use the collinear
+example above and set these keys under `graph_data`.
+
+```yaml
+graph_data:
+  independent_reference: true
+  h0_scfout_file_name: overlap.scfout
+  reference_only: false
+```
+
+The packer reads the geometry, `Hon0`/`Hoff0` and dimensionless
+`Sgon`/`Sgoff` from that file. The Hamiltonian has two identical channels.
+A single H0 channel is repeated. For two channels, the first is used after
+checking agreement (`atol=1e-8`, `rtol=1e-7`). Each graph carries
+`reference_unit="Hartree"`, `h0_independent=True` and a boolean
+`reference_orbitals[num_atoms, nao_max]` mask. Lengths are in Bohr.
+The signed moment `graph.spin_length * graph.spin_vec[:, 2]` comes from
+the initial up minus down populations of each atom in the input `.dat`.
+The packer skips the Mulliken output in both training and prediction.
+
+For prediction, set **both** flags to `true`. This requires only the `.dat`
+and geometry reference file as sample inputs. Omit `scfout_file_name` or
+leave the training target name in place. The CLI never searches for or reads
+the target in this mode. If an explicitly named target exists, both dry runs
+and packing compare file identities and reject an H0 that points to the same
+file, including through a symbolic link or hard link.
+
+The graph omits the SCF Hamiltonian, SCF overlap, total energy and iteration
+count. The equivalent Python call is
+
+```python
+from DFT_interfaces.openmx.magnetism.graph_data import build_collinear_graph
+
+graph = build_collinear_graph(
+    dat_text, None, None, species_settings, nao_max,
+    h0_payload=geometry_hs, independent_reference=True, reference_only=True,
+)
+```
+
+For labelled data the two files must have the same atom and directed edge
+order, including lattice images, inverse indices and Cartesian translations.
+Each file's `cell` must contain three row vectors in Bohr matching the full
+`.dat` lattice, including directions with no periodic neighbors. Direct Python
+calls with an older custom payload missing `cell` issue a warning and check
+only the available translations. Supply `cell` to verify all three vectors.
+
+The packer checks positions, orbital counts, ordered basis slots, the standard
+`s/p/d/f` PAO declarations when present, and Hermiticity of H0, Sg and both
+SCF spin Hamiltonians and their physical overlap.
+It accepts repeated atom pairs in different images and isolated structures.
+It rejects a missing reference and file aliases. For labelled data it also
+rejects exact copies of either full SCF spin channel at the graph's float32
+storage precision. Dry runs check file selection without running the reader.
+
+Native `HS.json` omits chemical identities, PAO names and calculation history.
+Keep the input and provenance for each calculation and ensure identical species,
+PAO files and ordering. Enabling this mode asserts that the reference came
+from a geometry-only calculation. A renamed or modified SCF file cannot
+always be identified from its numbers alone. Legacy graphs with copied
+targets must be repacked from independent inputs.
+
+The CLI supplies default basis tables for `nao_max` 14, 19 and 26. For a
+13-slot head specify every species' `basis` explicitly. For custom PAOs set
+the same slots in `species.overrides.<symbol>.basis` when packing and in
+`output_nets.HamGNN_out.overlap_reference.basis_overrides` when training.
 
 # Configuration reference
 
@@ -167,13 +247,14 @@ graph_data:
 - `graph_data.dat_file_name`, `graph_data.std_file_name`: optional explicit input filenames; otherwise the best matching file is discovered automatically.
 - `graph_data.scfout_file_name`: optional explicit SCF Hamiltonian filename; `overlap.scfout` is excluded from automatic discovery.
 - `graph_data.h0_scfout_file_name`: optional explicit reference-Hamiltonian filename. When set, it is read independently and populates `Hon0/Hoff0` in collinear mode. In non-collinear mode it also populates `iHon0/iHoff0`, and `Lon/Loff` are taken from this payload instead of the main Hamiltonian.
-- `graph_data.out_file_name`: optional explicit OpenMX output filename (default: auto-discovered `.out`). The Mulliken population summary in this file is parsed to populate `spin_length` and `spin_vec` in the output graph. If the file is missing or lacks a Mulliken section, spin attributes fall back to zero.
+- `graph_data.independent_reference`, `graph_data.reference_only` default to `false`. See [Independent collinear reference](#independent-collinear-reference) for input requirements.
+- `graph_data.out_file_name`: optional explicit OpenMX output filename (default: auto-discovered `.out`). Unless independent reference packing is enabled, the Mulliken population summary populates `spin_length` and `spin_vec`. If the file is missing or lacks a Mulliken section, spin attributes fall back to zero.
 - `graph_data.max_scf_iterations`: optional inclusive maximum SCF iteration count. Samples above this value are skipped or reported as errors according to `runtime.skip_errors`.
 - `convert_noncollinear.nonmagnetic_threshold`: vector-norm threshold below which XSF spin vectors are treated as nonmagnetic and assigned zero angles.
 - `make_xsf_spin.base_direction`: 3-vector used to generate magnetic vectors for every atom before masking.
 - `make_xsf_spin.mask`: optional per-atom scalar mask applied to `base_direction`.
 - `make_xsf_spin.vectors`: optional explicit `N x 3` magnetic vectors used instead of `base_direction`/`mask`.
-- `species.overrides`: optional per-element PAO, PBE, spin, spin constraint, and basis overrides. Note that `pack-graph-data` does not read spin from this field — `spin_length`/`spin_vec` are extracted from the `.out` file Mulliken analysis instead.
+- `species.overrides`: optional per-element PAO, PBE, spin, spin constraint, and basis overrides. The spin settings apply during input generation. Packaging uses the spin source described above.
 - `atom_spins`: optional 1-based per-atom `[spin_up, spin_down]` overrides for `convert-collinear` and `convert-noncollinear`.
 - `graph_data.read_openmx`: path to the `read_openmx` executable or its containing directory.
 - `graph_data.nao_max`: basis size selector used by graph-data packing.

@@ -146,6 +146,18 @@ def prepare_graphs(data, rows: Tensor, radii: Tensor, cutoff: float, width: floa
     out.cell_shift = data.cell_shift[rows]
     out.nbr_shift = data.nbr_shift[rows]
     out.inv_edge_idx = reverse
+    if getattr(data, "h0_independent", None) is not None:
+        # Independent blocks on the environment graph follow the same directed
+        # row order, including periodic images. Never index them by atom alone.
+        for field in ("Hoff0", "Sgoff"):
+            block = getattr(data, field, None)
+            if block is None or len(block) != e:
+                raise ValueError(f"{field} must follow the environment edge order")
+            setattr(out, field, block[rows])
+        # Keep optional fit targets aligned when fitting directly on PAO rows.
+        for field in ("Hoff", "Soff"):
+            if getattr(data, field, None) is not None:
+                setattr(out, field, getattr(data, field)[rows])
     return PairGraphs(env, out, rows.clone(), radii, cutoff, width, single_graph)
 
 
@@ -197,17 +209,32 @@ def collinear_blocks(head, graphs: PairGraphs, features, spin: Tensor) -> Tensor
     w_on, w_off = pair(head.onsite_weight_network, head.offsite_weight_network)
     j_on = head.construct_j_coupling_matrix(head.onsite_J_network(node)).flatten(1)
     j_off = head.construct_j_coupling_matrix(head.offsite_J_network(edge)).flatten(1)
-    gate = graphs.envelope.to(j_on)
+    envelope = graphs.envelope
+    gate = envelope.to(j_on)
     on, off = _exchange(g, spin.to(j_on), j_on, j_off * gate[:, None])
     m_on, m_off = w_on * on, w_off * off
     sites = torch.stack((base_on + m_on, base_on - m_on), dim=1)
     bonds = torch.stack((base_off + m_off, base_off - m_off), dim=1) * gate[:, None, None]
+    sites, bonds = _finalize_collinear(head, g, sites, bonds, inv, envelope)
+    return torch.cat((sites, bonds))
+
+
+def _finalize_collinear(head, data, sites, bonds, inv, envelope=None):
+    """Hermitian projection of both spins, then a single geometry reference."""
     d = head.nao_max
 
     def transpose(h):
         return h.unflatten(-1, (d, d)).transpose(-1, -2).flatten(-2)
 
-    return torch.cat(((sites + transpose(sites)) * 0.5, (bonds + transpose(bonds[inv])) * 0.5))
+    sites = (sites + transpose(sites)) * 0.5
+    bonds = (bonds + transpose(bonds[inv])) * 0.5
+    reference = getattr(head, "overlap_reference", None)
+    if reference is not None:
+        on, off = reference.blocks(data, envelope=envelope)
+        scale = reference.residual_scale(data)
+        sites = sites * scale + on.to(sites)
+        bonds = bonds * scale + off.to(bonds)
+    return sites, bonds
 
 
 def continuous_collinear(representation, head, graphs: PairGraphs,

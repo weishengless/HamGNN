@@ -545,7 +545,7 @@ This section provides detailed explanations of the parameter modules and paramet
 | `losses[].loss_weight` | float | Loss function weight | `27.211` (Hamiltonian), `0.27211` (band energy) |
 | `losses[].metric` | string | Loss calculation method | `mae` (mean absolute error), optional `mse` (mean squared error), `rmse` (root mean squared error), `cosine_similarity`, `sum_zero`, or `euclidean_loss` |
 | `losses[].prediction` | string | Prediction output | `hamiltonian`, `band_energy`, or other task-specific targets |
-| `losses[].target` | string | Target data | `hamiltonian`, `band_energy`, `band_gap`, `overlap`, `peak`, `hamiltonian_imag`, or `wavefunction` |
+| `losses[].target` | string | Target data | `hamiltonian`, `band_energy`, `band_gap`, `overlap`, `peak`, `hamiltonian_imag`, or `wavefunction` (unsupported with `overlap_reference`) |
 | `metrics` | list | List of evaluation metric definitions | Usually the same as losses |
 
 ### optim_params (Optimizer Parameters)
@@ -572,11 +572,12 @@ This section provides detailed explanations of the parameter modules and paramet
 | `ham_type` | string | Type of Hamiltonian to fit | `openmx` (OpenMX Hamiltonian), `abacus` (ABACUS Hamiltonian), `siesta` (SIESTA/HONPAS), or `pasp` |
 | `nao_max` | integer | Maximum number of atomic orbitals | `14` (short-period elements), `19` (common elements), `26` (all elements supported by OpenMX); for ABACUS, `27` or `40` are options |
 | `add_H0` | boolean | Whether to add predicted H_scf to H_nonscf | `true` |
+| `overlap_reference` | mapping or null | [Independent H0 + c Sg for collinear OpenMX](#independent-collinear-openmx-reference) | `null` |
 | `add_H_nonsoc` | boolean | Add non-SOC Hamiltonian (for SOC-coupled systems) | `false` |
 | `symmetrize` | boolean | Whether to apply Hermitian constraints to Hamiltonian | `true` |
 | `calculate_band_energy` | boolean | Whether to calculate bands for band training | `false` (primary training), `true` (secondary training) |
 | `num_k` | integer | Number of k-points used for band calculation | `5` |
-| `band_num_control` | integer, dictionary, or null | Controls the number of orbitals considered in band calculation | `8` (VBM±8 bands), `dict` (specifies basis number for each atom type), `null` (all bands) |
+| `band_num_control` | integer, dictionary, or null | Controls which bands enter the band-energy loss and export | `8` (half-width of the band window), `dict` (band counts by atom type), `null` (all bands). For [polarized reference models](#independent-collinear-openmx-reference), use `null` for edge supervision. |
 | `k_path` | list, string, or null | k-space path for band structure calculation; `auto` = auto-generate based on crystal symmetry | `null` (generate random k-points) |
 | `soc_switch` | boolean | Whether to fit SOC Hamiltonian | `false` |
 | `soc_basis` | string | SOC basis type | `'so3'` (SO(3)), `'su2'` (SU(2)) |
@@ -593,6 +594,153 @@ This section provides detailed explanations of the parameter modules and paramet
 | `return_forces` | boolean | Compute atomic forces during forward pass | `false` |
 | `create_graph` | boolean | Create computational graph for backprop (required for force derivatives) | `false` |
 | `calculate_sparsity` | boolean | Calculate sparsity ratio for loss correction | `true` |
+
+#### Independent collinear OpenMX reference
+
+Use this option when both spin channels share a geometry-dependent reference.
+Generate [independent OpenMX graphs](DFT_interfaces/openmx/magnetism/README.md#independent-collinear-reference)
+with `graph_data.independent_reference: true`. Specify a fixed train/validation/test
+split in `dataset_params.split_file` for comparable runs. A minimal change to the
+training YAML is
+
+```yaml
+output_nets:
+  HamGNN_out:
+    ham_type: openmx
+    ham_only: true
+    symmetrize: true
+    spin_constrained: true
+    collinear_spin: true
+    soc_switch: false
+    add_H0: false
+    zero_point_shift: false
+    overlap_reference:
+      mode: fit
+      unit: eV
+      residual_unit: Hartree
+```
+
+The head uses learned exchange weights. Legacy `add_H0`, `add_H_nonsoc` and
+target-dependent `zero_point_shift` must be off. Omitting `overlap_reference`
+keeps the existing model and state-dict layout.
+
+```text
+B = f (H0 + c Sg)              # same for both spins
+H_pred[spin] = B + residual[spin]  # convert both terms to the graph unit first
+X = f Sg
+Y[spin] = H_SCF[spin] - f H0
+c = sum(w X Y) / sum(w X X)    # sum over entries, structures and BOTH spins
+```
+
+Matrix MAE/MSE against the physical target measures the error of the learned
+residual against `H_SCF - B`. Band losses and exports use the reconstructed
+Hamiltonian directly. Use the exported `prediction_hamiltonian.npy` as-is.
+The [collinear band reader](DFT_interfaces/openmx/band_cal.py) uses the graph's
+orbital mask and physical overlap, falling back to Sg on geometry-only graphs.
+It leaves energies on the original scale for these graphs. The uniform
+eigenvalue shift by c holds for f = 1 and Sg = S. A spatial taper generally
+breaks that identity.
+
+Lightning fits once in `on_fit_start` on the training subset, before validation
+or optimization. Each rank reads a disjoint slice without sampler padding.
+Numerator and denominator are separately summed in FP64. Valid onsite and
+directed offsite entries have weight one. The standalone fit also accepts
+half-stored pairs and weights a missing reverse by two. Prediction requires
+both directions. The scalar, both energy units, orbital mapping, convention and taper are
+saved in the output module's state dict. Reload using the same enabled head and
+basis. Validation, resume and inference reuse the saved scalar. For a custom
+training loop call `head.overlap_reference.fit(train_split)` on the indexable
+training subset before the first forward.
+
+- An explicit split archive must contain `train_idx`, `val_idx` and `test_idx`.
+  Use disjoint, one-dimensional arrays of unique zero-based indices within the
+  dataset. Empty splits are allowed. Legacy runs with the reference disabled
+  may repeat training indices to oversample structures. Bounds and split
+  isolation checks apply in both modes.
+- For custom graphs, supply floating-point spin labels `Hon` and `Hoff` with
+  shapes `[atoms, 2, nao_max**2]` and `[edges, 2, nao_max**2]`, or omit both.
+  Each cell may be `[3, 3]` or `[1, 3, 3]`. Use the same layout within a batch.
+  Supply physical overlap blocks `Son` and `Soff` as single-channel arrays
+  of shape `[rows, nao_max**2]` or `[rows, 1, nao_max**2]`. Omitting both
+  uses the geometry overlap for band calculations. Each graph must have
+  the correct number of rows before batching. Active entries must be finite
+  and Hermitian, including the transpose relation between reverse images.
+  The solver uses the reconstructed Hamiltonian's precision.
+- To skip fitting, replace the mapping with, for example,
+  `{mode: fixed, coefficient: 0.25, unit: eV}`. The example is illustrative.
+  The coefficient uses `unit` (default `eV`). The network learns corrections
+  in `residual_unit` (default `Hartree`, matching the OpenMX packer). For older
+  checkpoints without this field, set it to the original training data unit.
+  The graph's `reference_unit` specifies the units of H0, H_SCF and the
+  reconstructed prediction. Use one unit per batch. Different batches may
+  use different units. For energy losses, metrics and scatter plots, the
+  model converts both predictions and targets to the checkpoint's
+  `residual_unit` before reduction. Choose loss weights in that unit.
+  For instance, an MAE in Hartree needs a factor of 27.211386245988 to
+  express it in eV. An MAE already in eV needs a factor of 1.
+- The reference is untapered by default. Set, for example,
+  `taper: {width: 1.0, radii: {6: 3.0, 8: 3.5}}` inside the mapping to switch
+  offsite blocks smoothly to zero over the last `width` before the sum of
+  the two PAO radii. Supply every element by atomic number. Use the units
+  of `pos` and `nbr_shift` (Bohr for the OpenMX packer). Onsites have f = 1.
+- If the PAO basis differs from the head defaults, set `basis_overrides`
+  inside the mapping. Keys are atomic numbers and values are ordered lists
+  of active zero-based orbital slots matching the packer's species overrides.
+  Select complete shells. The graph, head and checkpoint must agree.
+- For inference pack with `reference_only: true` as well, then run the
+  checkpoint in test mode on the geometry-only dataset. Keep labelled and
+  unlabelled batches separate.
+- Reference validation and test loaders use one crystal per batch. The
+  default Hamiltonian MAE averages over active matrix entries in both spins,
+  including onsite blocks and directed pairs. Both stages average equally over
+  unique crystals, excluding distributed sampler padding. This includes
+  `validation/total_loss` for checkpoint selection. Use the supplied data
+  module for distributed evaluation. Standalone validation with the standard
+  distributed sampler also supports one crystal per batch. Component logs
+  use separate keys such as `test/loss/L1Loss_hamiltonian` and
+  `test/metric/L1Loss_hamiltonian`. Only `test/total_loss` applies the
+  configured loss weights.
+- Prediction and target arrays retain each graph's units. Load
+  `reference_units.npz` for the per-crystal `reference_unit`, checkpoint
+  `residual_unit` and cumulative `hamiltonian_offsets`. Use consecutive
+  offsets to slice each crystal's rows before converting units. A new test
+  export in the same log directory removes obsolete Hamiltonian, gap and
+  band files produced by the reference exporter.
+- With `calculate_band_energy: true`, labelled and unlabelled tests save the
+  same prediction files even when the loss list omits band energy. Target
+  files follow the configured losses. In `prediction_band_energy.npy`,
+  each crystal's spin-up rows precede its spin-down rows. Slice crystal `i`
+  using `offsets[i]:offsets[i+1]` from `prediction_band_offsets.npy`. Its
+  k-points are row `i` of `prediction_k_vecs.npy`.
+- The head computes one indirect `band_gap` per crystal using neutral valence
+  across both spins before band windowing. If the occupied or empty edge is
+  unavailable, the gap is NaN and `band_gap_valid` is false. Band export
+  still works. Requesting a loss or metric for that gap raises an error.
+- **For polarized band-edge supervision, set `band_num_control: null` under
+  `output_nets.HamGNN_out`** to keep the full spectrum. With reciprocal
+  export disabled, an integer selects a window in each spin around the same
+  half-filling index `ceil(N/2)` for `N` valence electrons. Its half-width
+  is capped at that index. This keeps prediction and target rows aligned by
+  spin and band index, but can omit a true band edge from `band_energy` even
+  when `band_gap` is correct. For example, with two occupied spin-up states,
+  `band_num_control: 1` keeps the lowest two bands of each spin. If the
+  third spin-up band is the conduction edge, the window omits it.
+- For reciprocal batches with different basis sizes, `orbital_counts` and
+  `band_counts` give the unpadded dimensions per crystal. The head stacks all
+  spin-up crystals before all spin-down crystals in `HK` and `wavefunction`.
+  `SK` and `dSK` are shared across spins. Without overlap derivatives, `dSK`
+  is `None`.
+- Complex wavefunctions remain available from the head for analysis.
+  Independent phases and rotations within degenerate subspaces make raw
+  component errors ambiguous. Reference configurations reject `wavefunction`
+  as a loss or metric field. Use `hamiltonian`, `band_energy` or a valid
+  `band_gap` for supervision.
+- Tabulated H0 and Sg carry no position derivatives. Computing physical forces
+  or couplings also requires the geometry response of the reference and basis.
+
+Run `PYTHONPATH=. python tests/compare_overlap_reference.py` for a small CPU
+comparison of direct H, H0 and H0 + c Sg with identical initial weights and
+optimizer budgets. Its synthetic chain tests the implementation only.
 
 #### Smooth collinear blocks on external graphs (Python API)
 
@@ -635,7 +783,11 @@ response saturates continuously at unit magnitude. The returned tensor has
 shape `[n_atoms + n_output_edges, 2, nao_max**2]`, with onsite rows first and
 an explicit final Hermitian projection. The exchange sums follow the existing
 cell-image convention. Keep a consistent choice of unit-cell representatives.
-External reference matrices and overlap require separate continuity checks.
+With `overlap_reference` enabled, supply geometry blocks in the environment
+edge order. `prepare_graphs` selects the requested image rows. The saved taper
+must match the PAO envelope on those rows. The envelope is applied once to
+the residual and once to the separate reference before addition. External
+reference matrices and overlap require separate continuity checks.
 This API leaves the standard training entry point unchanged.
 
 ### representation_nets.HamGNN_pre (Representation Network Parameters)

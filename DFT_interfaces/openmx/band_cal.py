@@ -19,6 +19,15 @@ import argparse
 import yaml
 import torch
 
+def _joint_band_edges(spin_bands, valences):
+    """Neutral filling across both spins at each k, before any plotting shift."""
+    occupied = int(np.sum(valences))
+    energies = np.sort(np.concatenate(spin_bands, axis=0), axis=0)
+    if np.any(valences <= 0) or not 0 < occupied < len(energies):
+        return None
+    return energies[occupied - 1].max(), energies[occupied].min()
+
+
 def main():
     parser = argparse.ArgumentParser(description='band calculation')
     parser.add_argument('--config', default='band_cal.yaml', type=str, metavar='N')
@@ -64,6 +73,10 @@ def main():
     graph_data = np.load(graph_data_path, allow_pickle=True)
     graph_data = graph_data['graph'].item()
     graph_dataset = list(graph_data.values())
+    tagged = [bool(getattr(data, "h0_independent", False)) for data in graph_dataset]
+    independent = any(tagged)
+    if independent and (not all(tagged) or Ham_type != 'openmx' or not spin_colinear or soc_switch):
+        raise ValueError("independent graphs require a homogeneous collinear OpenMX run without SOC")
 
     num_val = np.zeros((99,), dtype=int)
     if Ham_type == 'openmx':
@@ -95,8 +108,9 @@ def main():
     else:
         raise NotImplementedError
 
-    for k in basis_def.keys():
-        basis_definition[k][basis_def[k]] = 1
+    if not independent:
+        for k in basis_def.keys():
+            basis_definition[k][basis_def[k]] = 1
     
     if soc_switch:
         # Calculate the length of H for each structure
@@ -282,32 +296,39 @@ def main():
             text_file.close()
 
     elif spin_colinear:
-        # Calculate the length of H for each structure
-        len_H = []
-        for i in range(len(graph_dataset)):
-            len_H.append(len(graph_dataset[i].Hon))
-            len_H.append(len(graph_dataset[i].Hoff))
-
+        # Exports already contain physical H. Geometry-only graphs have no target blocks.
+        counts = [(len(g.z), g.edge_index.shape[1]) for g in graph_dataset]
         if hamiltonian_path is not None:
             H = np.load(hamiltonian_path)
+            if independent and H.shape != (sum(n + e for n, e in counts), 2, nao_max**2):
+                raise ValueError("expected physical collinear blocks [sites + edges, 2, nao_max**2]")
             Hon_all, Hoff_all = [], []
-            idx = 0
-            for i in range(0, len(len_H), 2):
-                Hon_all.append(H[idx:idx + len_H[i]])
-                idx = idx+len_H[i]
-                Hoff_all.append(H[idx:idx + len_H[i+1]])
-                idx = idx+len_H[i+1]
+            start = 0
+            for n, e in counts:
+                Hon_all.append(H[start:start + n])
+                Hoff_all.append(H[start + n:start + n + e])
+                start += n + e
         else:
-            Hon_all, Hoff_all = [], []
-            for data in graph_dataset:
-                Hon_all.append(data.Hon.numpy())
-                Hoff_all.append(data.Hoff.numpy())
-        
+            if independent and any("Hon" not in g for g in graph_dataset):
+                raise ValueError("geometry-only graphs require hamiltonian_path")
+            Hon_all = [g.Hon.numpy() for g in graph_dataset]
+            Hoff_all = [g.Hoff.numpy() for g in graph_dataset]
+
         wfn_all = []
         for idx, data in enumerate(graph_dataset):
             # build crystal structure
-            Son = data.Son.numpy().reshape(-1, nao_max, nao_max)
-            Soff = data.Soff.numpy().reshape(-1, nao_max, nao_max)
+            if independent:
+                from hamgnn.models.overlap_reference import HARTREE_TO_EV
+
+                if data.reference_unit not in ("eV", "Hartree"):
+                    raise ValueError("unknown energy unit on independent graph")
+                scale = HARTREE_TO_EV if data.reference_unit == "Hartree" else 1.
+            if independent and "Son" not in data:
+                Son, Soff = data.Sgon, data.Sgoff
+            else:
+                Son, Soff = data.Son, data.Soff
+            Son = Son.numpy().reshape(-1, nao_max, nao_max)
+            Soff = Soff.numpy().reshape(-1, nao_max, nao_max)
             Hon = Hon_all[idx].reshape(-1, 2, nao_max, nao_max)
             Hoff = Hoff_all[idx].reshape(-1, 2, nao_max, nao_max)
             latt = data.cell.numpy().reshape(3,3)
@@ -331,7 +352,10 @@ def main():
                 k_path = [kpath_seek.kpath['kpoints'][k] for k in klabels]
                 label = [rf'${lb}$' for lb in klabels]            
                 
-            orb_mask = basis_definition[species].reshape(-1) # shape: [natoms*nao_max] 
+            orbitals = data.reference_orbitals.numpy() if independent else basis_definition[species]
+            if orbitals.shape != (len(species), nao_max):
+                raise ValueError("orbital mask does not match the requested basis size")
+            orb_mask = orbitals.reshape(-1)
             orb_mask = orb_mask[:,None] * orb_mask[None,:]       # shape: [natoms*nao_max, natoms*nao_max]
         
             kpts=kpoints_generator(dim_k=3, lat=latt)
@@ -342,11 +366,13 @@ def main():
         
             natoms = len(struct)
             
+            dtype = np.complex128 if independent else np.complex64
+            spin_bands = []
             for ispin in range(2):
                 eigen = []
                 for ik in range(len(k_vec)):            
-                    HK = np.zeros((natoms, natoms, nao_max, nao_max), dtype=np.complex64)
-                    SK = np.zeros((natoms, natoms, nao_max, nao_max), dtype=np.complex64)
+                    HK = np.zeros((natoms, natoms, nao_max, nao_max), dtype=dtype)
+                    SK = np.zeros((natoms, natoms, nao_max, nao_max), dtype=dtype)
     
                     na = np.arange(natoms)
                     HK[na,na,:,:] +=  Hon[na, ispin, :, :] # shape (natoms, nao_max, nao_max)
@@ -376,6 +402,10 @@ def main():
                     norbs = int(math.sqrt(SK.size))
                     SK = SK.reshape(norbs, norbs)
 
+                    if independent:
+                        eigen.append(eigh(HK, SK, eigvals_only=True))
+                        continue
+
                     SK_cuda = torch.complex(torch.Tensor(SK.real), torch.Tensor(SK.imag)).unsqueeze(0)
                     HK_cuda = torch.complex(torch.Tensor(HK.real), torch.Tensor(HK.imag)).unsqueeze(0)
                     L = torch.linalg.cholesky(SK_cuda)
@@ -387,16 +417,30 @@ def main():
                     orbital_energies = orbital_energies.squeeze(0)
                     eigen.append(orbital_energies.cpu().numpy())
 
-                eigen = np.swapaxes(np.array(eigen), 0, 1)*au2ev # (nbands, nk)
+                spin_bands.append(np.asarray(eigen).T * (scale if independent else au2ev))
 
-                # plot fermi line    
-                num_electrons = np.sum(num_val[species])
-                max_val = np.max(eigen[math.ceil(num_electrons/2)-1])
-                min_con = np.min(eigen[math.ceil(num_electrons/2)])
-                eigen = eigen - max_val
-                print(f'band info for spin No.{ispin}')
-                print(f"max_val = {max_val} eV")
-                print(f"band gap = {min_con - max_val} eV")
+            # Keep the raw energy zero in independent mode and use one occupied
+            # subspace for both spins. A full basis still has a valid spectrum.
+            center = 0.
+            if independent:
+                edges = _joint_band_edges(spin_bands, num_val[species])
+                if edges is None:
+                    center = None
+                    print("Joint band gap unavailable (missing filling or band edge)")
+                else:
+                    center, min_con = edges
+                    print(f"Joint valence maximum = {center} eV")
+                    print(f"Joint band gap = {min_con - center} eV")
+
+            for ispin, eigen in enumerate(spin_bands):
+                if not independent:
+                    num_electrons = np.sum(num_val[species])
+                    max_val = np.max(eigen[math.ceil(num_electrons/2)-1])
+                    min_con = np.min(eigen[math.ceil(num_electrons/2)])
+                    eigen = eigen - max_val
+                    print(f'band info for spin No.{ispin}')
+                    print(f"max_val = {max_val} eV")
+                    print(f"band gap = {min_con - max_val} eV")
 
                 if nk > 1:
                     # plotting of band structure
@@ -415,16 +459,19 @@ def main():
                     # plot bands
                     for n in range(norbs):
                         ax.plot(k_dist, eigen[n])
-                    ax.plot(k_dist, nk*[0.0], linestyle='--')
+                    if center is not None:
+                        ax.axhline(center, linestyle='--')
 
                     # put title
                     ax.set_title("Band structure")
                     ax.set_xlabel("Path in k-space")
                     ax.set_ylabel("Band energy (eV)")
-                    ax.set_ylim(-3, 3)
+                    if center is not None:
+                        ax.set_ylim(center - 3, center + 3)
                     # make an PDF figure of a plot
                     fig.tight_layout()
-                    plt.savefig(os.path.join(save_dir, f'band_spin{ispin}_{idx+1}.png'))#保存图片
+                    fig.savefig(os.path.join(save_dir, f'band_spin{ispin}_{idx+1}.png'))
+                    plt.close(fig)
                     print('Done.\n')
 
                 # Export energy band data
@@ -440,11 +487,10 @@ def main():
                     text_file.write("%f  " % k_node[ik])
                 text_file.write("\n")
 
-                node_index = node_index[1:]
                 for nb in range(len(eigen)):
                     for ik in range(nk):
                         text_file.write("%f    %f\n" % (k_dist[ik], eigen[nb,ik]))
-                        if ik in node_index[:-1]:
+                        if ik in node_index[1:-1]:
                             text_file.write('\n')
                             text_file.write("%f    %f\n" % (k_dist[ik], eigen[nb,ik]))       
                     text_file.write('\n')
