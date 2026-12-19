@@ -165,9 +165,14 @@ the initial up minus down populations of each atom in the input `.dat`.
 The packer skips the Mulliken output in both training and prediction.
 
 For prediction, set **both** flags to `true`. This requires only the `.dat`
-and geometry reference file as sample inputs. The graph omits the SCF
-Hamiltonian, SCF overlap, total energy and iteration count. The equivalent
-Python call is
+and geometry reference file as sample inputs. Omit `scfout_file_name` or
+leave the training target name in place. The CLI never searches for or reads
+the target in this mode. If an explicitly named target exists, both dry runs
+and packing compare file identities and reject an H0 that points to the same
+file, including through a symbolic link or hard link.
+
+The graph omits the SCF Hamiltonian, SCF overlap, total energy and iteration
+count. The equivalent Python call is
 
 ```python
 from DFT_interfaces.openmx.magnetism.graph_data import build_collinear_graph
@@ -189,9 +194,9 @@ The packer checks positions, orbital counts, ordered basis slots, the standard
 `s/p/d/f` PAO declarations when present, and Hermiticity of H0, Sg and both
 SCF spin Hamiltonians and their physical overlap.
 It accepts repeated atom pairs in different images and isolated structures.
-It rejects a missing reference, file aliases and exact copies of either
-full SCF spin channel at the graph's float32 storage precision. Dry runs check
-file selection without running the reader.
+It rejects a missing reference and file aliases. For labelled data it also
+rejects exact copies of either full SCF spin channel at the graph's float32
+storage precision. Dry runs check file selection without running the reader.
 
 Native `HS.json` omits chemical identities, PAO names and calculation history.
 Keep the input and provenance for each calculation and ensure identical species,

@@ -2,6 +2,7 @@
 """Synthetic native OpenMX payloads, including two images of the same pair."""
 from copy import deepcopy
 import json
+import os
 from pathlib import Path
 import shutil
 import struct
@@ -165,25 +166,32 @@ def test_lattice_axis_without_periodic_images(source):
         build_collinear_graph(DAT, STD, scf, BASIS, 14, h0_payload=geometry, independent_reference=True)
 
 
-def test_native_reader_requires_complete_hamiltonian_and_overlap(tmp_path):
+@pytest.fixture(scope="module")
+def native_reader(tmp_path_factory):
     compiler = shutil.which("cc")
     if compiler is None:
         pytest.skip("A C compiler is required to test read_openmx")
     source = Path(__file__).resolve().parents[1] / "DFT_interfaces/openmx/openmx_postprocess/read_openmx.c"
-    reader, path = tmp_path / "read_openmx", tmp_path / "overlap.scfout"
+    reader = tmp_path_factory.mktemp("openmx") / "read_openmx"
     subprocess.run([compiler, "-std=c99", "-O2", source, "-o", reader], check=True)
-    # OpenMX v3, one atom, one s orbital, no periodic neighbors. Stop after S.
+    return reader
+
+
+def _native_header(endian, spin):
+    # OpenMX v3, one atom, one s orbital, no periodic neighbors.
+    return (
+        struct.pack(endian + "7i", 1, 12 + spin, 1, 0, 0, 0, 1)
+        + bytes(4 * 8 + 4 * 4)  # atv and atv_ijk
+        + struct.pack(endian + "4i", 1, 0, 1, 0)  # orbitals, FNAN, natn, ncn
+        + struct.pack(endian + "12d", 0, 4, 1, 0, 0, 0, 5, 0, 0, 0, 0, 6)
+        + bytes((12 + 4) * 8)  # rtv, Gxyz
+    )
+
+
+def test_native_reader_requires_complete_hamiltonian_and_overlap(tmp_path, native_reader):
+    reader, path = native_reader, tmp_path / "overlap.scfout"
     for endian in ("<", ">"):
-        geometry = (
-            bytes(4 * 8 + 4 * 4)  # atv and atv_ijk
-            + struct.pack(endian + "4i", 1, 0, 1, 0)  # orbitals, FNAN, natn, ncn
-            + struct.pack(endian + "12d", 0, 4, 1, 0, 0, 0, 5, 0, 0, 0, 0, 6)
-            + bytes((12 + 4) * 8)  # rtv, Gxyz
-        )
-        record = (
-            struct.pack(endian + "7i", 1, 12, 1, 0, 0, 0, 1) + geometry
-            + struct.pack(endian + "2d", -0.125, 1.)
-        )
+        record = _native_header(endian, 0) + struct.pack(endian + "2d", -0.125, 1.)
         path.write_bytes(record)
         hs = cli._read_fresh(reader, path)
         assert hs["Hon"] == [[[-0.125]]] and hs["Son"] == [[1.]]
@@ -194,8 +202,7 @@ def test_native_reader_requires_complete_hamiltonian_and_overlap(tmp_path):
                 cli._read_fresh(reader, path)
 
         # Noncollinear records require the angular momentum block after D_OLP.
-        nc = (struct.pack(endian + "7i", 1, 15, 1, 0, 0, 0, 1) + geometry
-              + struct.pack(endian + "8d", *([0.] * 7), 1.))  # H, iH, S
+        nc = _native_header(endian, 3) + struct.pack(endian + "8d", *([0.] * 7), 1.)  # H, iH, S
         tail = struct.pack(endian + "6d", 0., 0., 0., .9, .8, .7)
         for end in (0, 23, 40, 47):
             path.write_bytes(nc + tail[:end])
@@ -203,6 +210,51 @@ def test_native_reader_requires_complete_hamiltonian_and_overlap(tmp_path):
                 cli._read_fresh(reader, path)
         path.write_bytes(nc + tail)
         assert cli._read_fresh(reader, path)["Lon"] == [[[.9, .8, .7]]]
+
+
+@pytest.fixture
+def inference_config(tmp_path):
+    single_atom = DAT.replace("1 H  0 0 0  0.7 0.3\n2 He 1 0 0  0.5 1.5", "1 He 0 0 0  1 1")
+    (tmp_path / "openmx.dat").write_text(single_atom)
+    settings = dict(independent_reference=True, reference_only=True,
+                    scfout_file_name="openmx.scfout", h0_scfout_file_name="overlap.scfout")
+    return dict(species={"overrides": BASIS}, graph_data=settings)
+
+
+@pytest.mark.parametrize("alias", ["same_path", "symlink", "hardlink"])
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_reference_only_rejects_explicit_target_alias(tmp_path, inference_config, alias, dry_run):
+    settings = inference_config["graph_data"]
+    target = tmp_path / settings["scfout_file_name"]
+    h0 = tmp_path / settings["h0_scfout_file_name"]
+    # Equal SCF spin channels would otherwise pass the geometry-only checks.
+    target.write_bytes(_native_header("<", 1) + struct.pack("<3d", -.75, -.75, 1.))
+    if alias == "same_path":
+        settings["h0_scfout_file_name"] = target.name
+    elif alias == "symlink":
+        h0.symlink_to(target.name)
+    else:
+        os.link(target, h0)
+    with pytest.raises(ConfigError, match="different files"):
+        cli._pack_graph_for_root(tmp_path, inference_config, "collinear", None, 14, dry_run=dry_run)
+
+
+@pytest.mark.parametrize("target", ["missing", "distinct", "unspecified"])
+def test_reference_only_needs_no_target(tmp_path, native_reader, inference_config, target):
+    settings = inference_config["graph_data"]
+    geometry = tmp_path / "geometry.scfout"
+    geometry.write_bytes(_native_header("<", 0) + struct.pack("<2d", -.125, 1.))
+    (tmp_path / settings["h0_scfout_file_name"]).symlink_to(geometry.name)
+    if target == "distinct":
+        (tmp_path / settings["scfout_file_name"]).write_bytes(b"must not be read")
+    elif target == "unspecified":
+        # Discovering geometry.scfout as a target would falsely reject this link.
+        del settings["scfout_file_name"]
+    args = (tmp_path, inference_config, "collinear", native_reader, 14)
+    assert cli._pack_graph_for_root(*args, dry_run=True) == tmp_path
+    graph = cli._pack_graph_for_root(*args)
+    assert graph.h0_independent and "Hon" not in graph
+    assert graph.Hon0[0, :, 0].tolist() == [-.125, -.125]
 
 
 def test_legacy_fallback_is_unmarked_and_opt_in_rejects_copies():

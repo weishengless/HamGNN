@@ -178,29 +178,17 @@ class NPZGraphDataset(Dataset):
                 self.preloaded_data[idx] = data
     
     def _process_graph(self, data):
-        """Process the graph data to ensure consistent format"""
-        # If the data is already a torch_geometric.data.Data object, return it directly
-        if isinstance(data, Data):
-            # Keep transforms and cache entries from mutating the NPZ backing
-            # list when a graph is read again after LRU eviction.
-            return data.clone()
-        
-        # If the data is a dictionary, attempt to convert it to a Data object
+        """Decode a graph without exposing NPZ storage to in-place transforms."""
         if isinstance(data, dict) and 'edge_index' in data:
-            # Convert a NumPy array to a PyTorch tensor
-            processed_data = {}
-            for key, value in data.items():
-                if isinstance(value, np.ndarray):
-                    processed_data[key] = torch.from_numpy(value)
-                else:
-                    processed_data[key] = value
-            
-            # Create a Data object
-            return Data(**processed_data)
-            
-        # Return as is when conversion is not possible
-        return data
-    
+            data = Data(**{
+                key: torch.from_numpy(value) if isinstance(value, np.ndarray) else value
+                for key, value in data.items()
+            })
+
+        # Both existing tensors and from_numpy views alias the source record.
+        # Clone once per cache miss or preload, before applying any transform.
+        return data.clone() if isinstance(data, Data) else data
+
     def __len__(self):
         return len(self.indices)
     

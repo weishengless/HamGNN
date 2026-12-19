@@ -188,7 +188,10 @@ def _select_best_file(directory: Path, suffix: str, root_name: str, *, exclude_n
     return max(candidates, key=score)
 
 
-def _resolve_graph_file(root: Path, config, config_key: str, suffix: str, *, exclude_names=None):
+def _resolve_graph_file(
+    root: Path, config, config_key: str, suffix: str, *, exclude_names=None, optional_explicit=False,
+):
+    """For optional explicit inputs, skip discovery and allow the file to be absent."""
     graph_data = config.get("graph_data", {})
     explicit_name = graph_data.get(config_key)
     if explicit_name is not None:
@@ -196,8 +199,12 @@ def _resolve_graph_file(root: Path, config, config_key: str, suffix: str, *, exc
             raise ConfigError(f"graph_data.{config_key} must be a non-empty filename.")
         candidate = root / explicit_name
         if not candidate.is_file():
+            if optional_explicit:
+                return None
             raise ConfigError(f"Configured graph_data.{config_key} file not found: '{candidate}'.")
         return candidate
+    if optional_explicit:
+        return None
     return _select_best_file(root, suffix, root.name, exclude_names=exclude_names)
 
 
@@ -251,16 +258,19 @@ def _pack_graph_for_root(root: Path, config, mode: str, read_openmx, nao_max: in
 
     dat_text = dat_file.read_text(encoding="utf-8")
     std_text = None
+    # Inference can reuse a training config. Check the identity of an explicitly
+    # named target if present, without discovering or reading any SCF labels.
+    excluded = {"overlap.scfout"}
+    if independent:
+        excluded.add(h0_scfout_file.name)
+    scfout_file = _resolve_graph_file(
+        root, config, "scfout_file_name", ".scfout", exclude_names=excluded,
+        optional_explicit=reference_only,
+    )
+    if independent and scfout_file is not None and h0_scfout_file.samefile(scfout_file):
+        raise ConfigError("Independent H0 and SCF target must be different files.")
     if not reference_only:
         std_file = _resolve_graph_file(root, config, "std_file_name", ".std")
-        excluded = {"overlap.scfout"}
-        if independent:
-            excluded.add(h0_scfout_file.name)
-        scfout_file = _resolve_graph_file(
-            root, config, "scfout_file_name", ".scfout", exclude_names=excluded
-        )
-        if independent and h0_scfout_file.samefile(scfout_file):
-            raise ConfigError("Independent H0 and SCF target must be different files.")
         std_text = std_file.read_text(encoding="utf-8")
         max_scf = parse_scf_iterations(std_text)
         parse_energy(std_text)
