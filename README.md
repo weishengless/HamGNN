@@ -701,6 +701,12 @@ values in the example are illustrative. Rebuild both neighbor lists and
 envelopes for each geometry. For a shared graph, supply only PAO pairs,
 select all rows, and set `single_graph=True`.
 
+Include each directed `(source, destination, cell_shift)` only once, even for
+edges excluded from the output. If supplied, `cell` contains lattice vectors
+as rows and `nbr_shift` must equal `cell_shift @ cell`. For isolated atoms
+keep an empty `[2, 0]` edge index, `[0, 3]` shifts and empty integer index
+vectors. The result then contains only onsite blocks.
+
 The quintic envelope weights messages before each neighbor sum, exchange
 terms before accumulation, and the complete offsite output. The signed spin
 response saturates continuously at unit magnitude. The returned tensor has
