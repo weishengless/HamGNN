@@ -24,7 +24,7 @@ from torch_geometric.nn import global_mean_pool
 from torch_scatter import scatter
 
 from .continuous_collinear import _finalize_collinear
-from .overlap_reference import OverlapReference, reference_basis
+from .overlap_reference import OverlapReference, physical_blocks, reference_basis
 from ..nn.interaction_blocks import ResidualBlock
 from ..nn.tensor_decomposition import E3TensorDecomposition
 from ..physics.Clebsch_Gordan_coefficients import ClebschGordanCoefficients
@@ -3094,14 +3094,6 @@ class HamGNNPlusPlusOut(nn.Module):
                 raise ValueError("overlap_reference cannot use legacy H0 or label alignment")
             if ('Hon' in data) != ('Hoff' in data) or ('Son' in data) != ('Soff' in data):
                 raise ValueError("provide both onsite and offsite blocks or omit both")
-            if 'Hon' in data:
-                # Reject missing spin axes before masked_fill can broadcast atom
-                # or edge rows into the two spin channels, even after a reload.
-                for name, rows in (("Hon", len(data.z)), ("Hoff", data.edge_index.size(1))):
-                    block = data[name]
-                    shape = (rows, 2, self.nao_max**2)
-                    if not torch.is_tensor(block) or not block.is_floating_point() or block.shape != shape:
-                        raise ValueError(f"invalid {name}, expected float blocks {shape}")
 
         # Data format compatibility handling
         if 'H0_u' in data:
@@ -3816,18 +3808,18 @@ class HamGNNPlusPlusOut(nn.Module):
                 # For collinear spin or non-SOC case
                 collinear_hamiltonian = self.concatenate_hamiltonians_by_crystal(data, collinear_onsite, collinear_offsite)
                 has_targets = 'Hon' in data
-                if reference is not None and (has_targets or self.get_nonzero_mask_tensor):
+                if reference is not None and (has_targets or self.get_nonzero_mask_tensor
+                                               or self.calculate_band_energy):
                     valid = data.reference_orbitals
                     src, dst = data.edge_index
-                    on_mask = (valid[:, :, None] & valid[:, None, :]).flatten(1)[:, None]
-                    off_mask = (valid[src, :, None] & valid[dst, None, :]).flatten(1)[:, None]
+                    on_mask = valid[:, :, None] & valid[:, None, :]
+                    off_mask = valid[src, :, None] & valid[dst, None, :]
                 if has_targets:
                     target_on, target_off = data.Hon, data.Hoff
                     if reference is not None:
-                        # Match the fit mask before reducing losses. Multiplying
-                        # by zero would leave NaN/Inf padding nonfinite.
-                        target_on = target_on.masked_fill(~on_mask, 0.)
-                        target_off = target_off.masked_fill(~off_mask, 0.)
+                        target_on, target_off = physical_blocks(
+                            data, "H", on_mask, off_mask, inverse_edge_indices
+                        )
                     data.hamiltonian = self.concatenate_hamiltonians_by_crystal(data, target_on, target_off)
 
                 # Calculate band structure if requested
@@ -3837,8 +3829,18 @@ class HamGNNPlusPlusOut(nn.Module):
                         # Preserve PyG's original cell layout for unbatching.
                         spectral_data = copy.copy(data)
                         spectral_data.cell = data.cell.reshape(len(data.node_counts), 3, 3)
-                        if 'Son' not in data:
-                            spectral_data.Son, spectral_data.Soff = data.Sgon, data.Sgoff
+                        spectral_data.Son, spectral_data.Soff = physical_blocks(
+                            data, "S" if "Son" in data else "Sg", on_mask, off_mask, inverse_edge_indices
+                        )
+                        # Each offsite index_put must match the complex dtype of H(k).
+                        # Cast once on the private copy, before solving for either spin.
+                        spectral_data.nbr_shift = spectral_data.nbr_shift.to(collinear_onsite)
+                        spectral_data.Son = spectral_data.Son.to(collinear_onsite)
+                        spectral_data.Soff = spectral_data.Soff.to(collinear_onsite)
+                        if self.export_reciprocal_values:
+                            for field in ("dSon", "dSoff"):
+                                if field in spectral_data:
+                                    spectral_data[field] = spectral_data[field].to(collinear_onsite)
                     lattice_vectors = spectral_data.cell
                     k_vectors = []
                     for idx in range(data.batch[-1] + 1):
@@ -3888,7 +3890,10 @@ class HamGNNPlusPlusOut(nn.Module):
                         # Transform k-points to reciprocal space
                         k_vec = k_vec.dot(lat_per_inv[np.newaxis, :, :])
                         k_vec = k_vec.reshape(-1, 3)
-                        k_vec = torch.Tensor(k_vec).type_as(onsite_hamiltonian)
+                        if reference is not None:
+                            k_vec = collinear_onsite.new_tensor(k_vec)
+                        else:
+                            k_vec = torch.Tensor(k_vec).type_as(onsite_hamiltonian)
                         k_vectors.append(k_vec)
 
                     # Store k-vectors for band structure calculation
@@ -3901,7 +3906,9 @@ class HamGNNPlusPlusOut(nn.Module):
                         wavefunction = spectrum["wavefunction"]
                         if has_targets:
                             with torch.no_grad():
-                                target = self._reference_spectra(target_on, target_off, spectral_data)
+                                target = self._reference_spectra(
+                                    target_on.to(collinear_onsite), target_off.to(collinear_onsite), spectral_data
+                                )
                                 data.band_energy = target["band_energy"]
                                 data.band_energy_up, data.band_energy_down = data.band_energy.chunk(2)
                                 data.wavefunction = target["wavefunction"]
@@ -4147,7 +4154,9 @@ class HamGNNPlusPlusOut(nn.Module):
                     # Add mask tensor if requested
                     if self.get_nonzero_mask_tensor:
                         if reference is not None:
-                            mask_all = self.concatenate_hamiltonians_by_crystal(data, on_mask, off_mask).expand(-1, 2, -1)
+                            mask_all = self.concatenate_hamiltonians_by_crystal(
+                                data, on_mask.flatten(1)[:, None], off_mask.flatten(1)[:, None]
+                            ).expand(-1, 2, -1)
                         else:
                             mask_all = self.build_column_wise_interaction_masks(data)
                         result['mask'] = mask_all

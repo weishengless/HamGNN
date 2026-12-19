@@ -95,3 +95,55 @@ def test_two_atoms_have_two_distinct_spin_targets_each(label_head):
     batch = Batch.from_data_list([dimer()])
     label_head(batch, features(batch))
     torch.testing.assert_close(batch.hamiltonian[:2, :, 0], torch.tensor([[3., 4.], [8., 9.]]))
+
+
+@pytest.mark.parametrize("field", ["Hon", "Hoff", "Son", "Soff", "Hon0", "Sgoff"])
+def test_pyg_compensating_row_counts_cannot_move_blocks_between_crystals(label_head, field):
+    left, right = dimer(), dimer()
+    left[field] = left[field][:1]
+    right[field] = torch.cat((right[field], right[field][-1:]))
+    if field == "Hon":
+        right.Hon[0, :, 0] = torch.tensor([123., 124.])
+    batch = Batch.from_data_list([left, right])
+    assert len(batch[field]) == 4
+    with pytest.raises(ValueError, match=field):
+        label_head(batch, features(batch))
+    with pytest.raises(ValueError, match=field):
+        OverlapReference().fit([batch])
+
+
+@pytest.mark.parametrize("field", ["Hon", "Hoff"])
+@pytest.mark.parametrize("value,reason", [(float("nan"), "finite"), (0.4, "Hermitian")])
+def test_active_targets_are_checked_on_fixed_and_reloaded_heads(label_head, field, value, reason):
+    graph = dimer()
+    graph[field][0, 0, 1] = value
+    batch = Batch.from_data_list([graph])
+    with pytest.raises(ValueError, match=field + ".*" + reason):
+        label_head(batch, features(batch))
+
+
+@pytest.mark.parametrize("field", ["Son", "Soff"])
+@pytest.mark.parametrize("malformation", ["spin", "nonfinite", "asymmetric"])
+def test_physical_overlap_checked_before_band_solve(band_head, field, malformation):
+    graph = dimer()
+    graph.Son[1, 1] = graph.Son[1, 13] = .5
+    if malformation == "spin":
+        graph[field] = graph[field][:, None].repeat(1, 2, 1)
+    else:
+        graph[field][0, 1] = .4 if malformation == "asymmetric" else float("nan")
+    batch = Batch.from_data_list([graph])
+    with pytest.raises(ValueError, match=field):
+        band_head(batch, features(batch))
+
+
+def test_valid_overlap_and_padding_preserve_atom_order(band_head):
+    graph = dimer()
+    graph.Son[1, 1] = graph.Son[1, 13] = .5
+    graph.Son[:, -1] = float("nan")
+    graph.Soff[:, -1] = float("inf")
+    batch = Batch.from_data_list([graph])
+    out = band_head(batch, features(batch))
+    assert torch.isfinite(out["SK"]).all() and torch.isfinite(batch.band_energy).all()
+    assert out["SK"][0, 0, 5, 6].real.item() == pytest.approx(.5)
+    assert batch.band_energy[:10, 0].max().item() == pytest.approx(11.033223, abs=1e-5)
+    assert torch.isnan(batch.Son[:, -1]).all()

@@ -8,6 +8,8 @@ from numbers import Real
 import torch
 from torch import Tensor, distributed as dist, nn
 
+from ..utils.periodic import validate_cartesian_shifts
+
 
 HARTREE_TO_EV = 27.211386245988
 _EV = {"eV": 1., "Hartree": HARTREE_TO_EV}
@@ -137,14 +139,25 @@ def _pairs(data, n, allow_half):
             if (not isinstance(cell, Tensor) or cell.shape not in ((3 * count, 3), (count, 3, 3))
                     or not torch.isfinite(cell).all()):
                 raise ValueError("expected one finite 3 by 3 cell per structure")
-            cells = cell.reshape(count, 3, 3).double()
-            if batch is None:
-                expected = shift.double() @ cells[0]
-            else:
-                expected = torch.bmm(shift.double()[:, None], cells[batch[src]]).squeeze(1)
-            if not torch.allclose(cart.double(), expected, atol=1e-6, rtol=1e-6):
-                raise ValueError("nbr_shift must equal cell_shift @ cell")
+            validate_cartesian_shifts(shift, cart, cell.reshape(count, 3, 3),
+                                      None if batch is None else batch[src])
     return src, dst, reverse
+
+
+def _check_block_partitions(data):
+    """Reject compensating row-count errors across collated PyG structures."""
+    # PyG records the cumulative per-field offsets during collation. Totals
+    # alone cannot distinguish two dimers from a one-row and a three-row label.
+    slices = getattr(data, "_slice_dict", None)
+    if not slices or getattr(data, "num_graphs", 1) == 1:
+        return
+    for axis, fields in (
+        ("z", ("reference_orbitals", "Hon0", "Sgon", "Hon", "Son")),
+        ("edge_index", ("Hoff0", "Sgoff", "Hoff", "Soff")),
+    ):
+        for field in fields:
+            if field in slices and not torch.equal(slices[field], slices[axis]):
+                raise ValueError(f"{field} rows do not match {axis} in every structure")
 
 
 def _matrix(data, name, valid, reverse, channels, *, fitting):
@@ -166,6 +179,16 @@ def _matrix(data, name, valid, reverse, channels, *, fitting):
     if not torch.allclose(x, transposed, atol=1e-6):
         raise ValueError(f"{name} must be Hermitian across reverse periodic images")
     return (x + transposed) * .5
+
+
+def physical_blocks(data, prefix, on_mask, off_mask, reverse):
+    """Check physical H or S on the same active slots as the reference fit."""
+    channels = 2 if prefix == "H" else 1
+    on = _matrix(data, prefix + "on", on_mask, None, channels, fitting=False)
+    off = _matrix(data, prefix + "off", off_mask, reverse, channels, fitting=False)
+    if channels == 1:
+        return on[:, 0], off[:, 0]
+    return on, off
 
 
 class OverlapReference(nn.Module):
@@ -264,6 +287,7 @@ class OverlapReference(nn.Module):
             raise ValueError("expected nonempty boolean reference_orbitals per atom")
         if self._basis is not None and not torch.equal(self._basis.to(z.device)[z], valid):
             raise ValueError("reference_orbitals must match the output head basis_def")
+        _check_block_partitions(data)
         src, dst, reverse = _pairs(data, len(z), fitting)
         gate = self._gate(data, src, dst, reverse, envelope, fitting=fitting)
         for kind, left, right, inv, f in (
