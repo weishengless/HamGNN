@@ -8,7 +8,7 @@ atomic data and radial/spherical encodings.
 """
 
 import torch
-from torch.utils.checkpoint import checkpoint
+from torch.utils.checkpoint import checkpoint, set_checkpoint_early_stop
 from e3nn import o3
 from easydict import EasyDict
 from typing import Optional, Dict
@@ -36,6 +36,27 @@ from ..utils.basis_functions import (
 )
 from ..utils.cutoff_functions import CosineCutoff, cuttoff_envelope
 from ..utils.math_utils import upgrade_tensor_precision
+
+
+class _StableScriptReplay:
+    # A gradient penalty or repeated backward can replay a layer several
+    # times. Each entry needs a fresh one-shot TorchScript context.
+    def __init__(self):
+        self._contexts = []
+
+    def __enter__(self):
+        context = torch.jit.optimized_execution(False)
+        self._contexts.append(context)
+        return context.__enter__()
+
+    def __exit__(self, *exc):
+        return self._contexts.pop().__exit__(*exc)
+
+
+def _smooth_checkpoint_context():
+    # TorchScript can specialize the graph after the first forward and save
+    # different intermediates on replay. Use the same plan on both passes.
+    return _StableScriptReplay(), _StableScriptReplay()
 
 
 class LayerCheckpointModule(torch.nn.Module):
@@ -267,8 +288,16 @@ class HamGNNConvE3(BaseModel):
                 node_feats = graph[AtomicDataDict.NODE_FEATURES_KEY]
                 edge_feats = graph[AtomicDataDict.EDGE_FEATURES_KEY]
                 graph_snapshot = graph.to_dict()
-                new_node, new_edge = checkpoint(  # pyright: ignore[reportGeneralTypeIssues]
-                    self.layer_checkpoints[i], node_feats, edge_feats, graph_snapshot, use_reentrant=True)
+                args = (self.layer_checkpoints[i], node_feats, edge_feats, graph_snapshot)
+                if "hamgnn_message_envelope" in graph_snapshot:
+                    # Non-reentrant checkpointing tracks the differentiable
+                    # envelope nested in the snapshot. Scripted e3nn layers
+                    # cannot propagate the internal early-stop exception.
+                    with set_checkpoint_early_stop(False):
+                        new_node, new_edge = checkpoint(
+                            *args, use_reentrant=False, context_fn=_smooth_checkpoint_context)
+                else:
+                    new_node, new_edge = checkpoint(*args, use_reentrant=True)
                 graph[AtomicDataDict.NODE_FEATURES_KEY] = new_node
                 graph[AtomicDataDict.EDGE_FEATURES_KEY] = new_edge
             else:
