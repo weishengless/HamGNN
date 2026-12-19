@@ -345,3 +345,60 @@ def test_no_output_edges_still_has_onsite_exchange():
     assert h.shape == (3, 2, 1)
     torch.testing.assert_close(h[:, 0, 0], 1 + m)
     torch.testing.assert_close(h[:, 1, 0], 1 - m)
+
+
+@pytest.mark.parametrize("early", [True, False])
+@pytest.mark.parametrize("single_graph", [True, False])
+def test_fresh_gate_derivatives_across_forwards(early, single_graph):
+    # Probe the taper midpoint of each gate. A live radial term would still
+    # produce a plausible derivative if the envelope had been detached.
+    class Probe:
+        cutoff = 4.
+        build_internal_graph = False
+
+        def __call__(self, graph):
+            src, dst = graph.edge_index
+            r = (graph.pos[dst] - graph.pos[src] + graph.nbr_shift).norm(dim=-1)
+            return {"node_attr": graph.pos[:, :1],
+                    "edge_attr": (r * graph.hamgnn_message_envelope)[:, None]}
+
+    def prepare(distance):
+        d = sample()
+        d.pos = d.pos.double()
+        d.pos[2, 1] = distance
+        d.pos.requires_grad_(early)
+        g = graphs(d, list(range(6)), single_graph=single_graph)
+        d.pos.requires_grad_()
+        return d, g
+
+    def evaluate(g):
+        blocks = continuous_collinear(Probe(), scalar_head(), g, torch.ones(3), 1.)
+        # The onsite exchange probes message edges, the bond the output gate.
+        return blocks[0, 0, 0] + blocks[5, 0, 0]
+
+    d, g = prepare(2.5)
+    step = 1.e-5
+    with torch.no_grad():
+        diff = (evaluate(prepare(2.5 + step)[1]) - evaluate(prepare(2.5 - step)[1])) / (2 * step)
+    assert diff.abs() > 1.
+    for _ in range(2):
+        dy = torch.autograd.grad(evaluate(g), d.pos)[0][2, 1]
+        torch.testing.assert_close(dy, diff, atol=1.e-7, rtol=1.e-7)
+
+
+def test_prepared_rows_are_independent_of_caller_buffer():
+    rows = torch.arange(4)
+    pair = prepare_graphs(sample(), rows, torch.full((3,), 1.5), 4., 1.)
+    rows.copy_(torch.tensor([2, 3, 0, 1]))
+    assert pair.rows.tolist() == [0, 1, 2, 3]
+
+
+def test_reject_integer_positions_and_wrapped_inverse_images():
+    d = sample()
+    d.pos = d.pos.long()
+    with pytest.raises(ValueError, match="floating point positions"):
+        graphs(d, [0, 1])
+    d = sample()
+    d.cell_shift = d.cell_shift.byte()
+    with pytest.raises(ValueError, match="reverse edges"):
+        graphs(d, [0, 1])
