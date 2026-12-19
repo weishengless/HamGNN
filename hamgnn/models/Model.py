@@ -14,12 +14,21 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 import torch.optim as optim
+from torch.utils.data import BatchSampler, DistributedSampler
 from torch.nn import functional as F
 import lightning.pytorch as pl
 from typing import List, Dict, Union, Callable, Optional, Any
 
 from ..utils.losses import RMSELoss, validate_reference_objectives
 from ..utils.visualization import scatter_plot
+
+
+def _in_objective_unit(value, field, scale):
+    """Convert only energies, leaving graph-unit tensors and exports untouched."""
+    if scale != 1. and field.lower() in ("hamiltonian", "band_energy", "band_gap",
+                                         "band_energy_up", "band_energy_down"):
+        return value * scale
+    return value
 
 
 class Model(pl.LightningModule):
@@ -210,13 +219,22 @@ class Model(pl.LightningModule):
     def _criterion_value(self, batch, predictions, spec, *, loss):
         """Use the same valid-entry denominator for reference losses and metrics."""
         fn = spec["metric"]
+        field = spec["prediction"].lower()
         inputs = self._criterion_inputs(batch, predictions, spec)
         # Also guard custom loops that replace the configured objective after setup.
         reference = getattr(self.output_module, "overlap_reference", None)
-        if reference is not None and any(torch.is_tensor(x) and x.is_complex() for x in inputs):
-            validate_reference_objectives([spec])
+        if reference is not None:
+            if any(torch.is_tensor(x) and x.is_complex() for x in inputs):
+                validate_reference_objectives([spec])
+            # Convert both operands before nonlinear reductions such as MSE.
+            scale = reference.objective_scale(reference.objective_input_unit(batch))
+            inputs = tuple(_in_objective_unit(x, spec[key], scale)
+                           for x, key in zip(inputs, ("prediction", "target")))
+            if field == "hamiltonian" and len(inputs) == 2:
+                # MSE backward requires matching dtypes even with FP64 labels.
+                pred, target = inputs
+                inputs = pred, target.to(dtype=pred.dtype)
         value = fn(*inputs)
-        field = spec["prediction"].lower()
         if "target" not in spec:
             return value
         if reference is None:
@@ -251,7 +269,7 @@ class Model(pl.LightningModule):
         return f"{mode}/{name}_{spec['prediction']}"
 
     def _epoch_metric(self, name, value, row_metrics):
-        """Give each test crystal one vote, deferring DDP logs until deduplication."""
+        """Defer indexed evaluation logs until sampler padding has been removed."""
         if row_metrics is None:
             reference_test = name.startswith("test/") and getattr(self.output_module, "overlap_reference", None) is not None
             self.log(name, value, on_step=False, on_epoch=True, sync_dist=self._use_sync_dist(),
@@ -317,6 +335,31 @@ class Model(pl.LightningModule):
         )
         return loss
 
+    def _validation_row(self, batch, batch_idx):
+        """Identify repeated reference crystals without guessing a custom sampler's order."""
+        if getattr(self.output_module, "overlap_reference", None) is None:
+            return None
+        if hasattr(batch, "hamgnn_export_row"):
+            return int(batch.hamgnn_export_row.item())
+
+        # Trainer.validate may receive a standalone loader instead of our data module.
+        loader = getattr(self.trainer, "val_dataloaders", None)
+        single = getattr(loader, "batch_size", None) == 1
+        world = getattr(self.trainer, "world_size", 1)
+        if world == 1:
+            return batch_idx if single else None
+        sampler = getattr(loader, "sampler", None)
+        if (type(sampler) is DistributedSampler and sampler.num_replicas == world
+                and type(loader.batch_sampler) is BatchSampler and getattr(loader, "in_order", True)):
+            # DistributedSampler pads by cycling the start of its global index
+            # list, then takes strided shards. This also holds after shuffling.
+            if single:
+                return (batch_idx * world + sampler.rank) % len(sampler.dataset)
+            if sampler.total_size <= len(sampler.dataset):
+                return None
+        raise ValueError("distributed reference validation requires graph_data_module "
+                         "or a standard DistributedSampler with batch_size=1")
+
     def validation_step(self, batch: Dict[str, torch.Tensor], batch_idx: int) -> Dict:
         """
         Perform a single validation step.
@@ -336,32 +379,22 @@ class Model(pl.LightningModule):
         # Enable gradients if required for derivatives
         torch.set_grad_enabled(self.requires_derivatives)
         
+        row = self._validation_row(batch, batch_idx)
         self._enable_position_gradients(batch)
         predictions = self(batch)
         
-        val_loss = self.calculate_loss(batch, predictions, 'validation')
-        self.log(
-            "validation/total_loss",
-            val_loss,
-            on_step=False,
-            on_epoch=True,
-            prog_bar=False,
-            sync_dist=self._use_sync_dist(),
-        )
-        self.log(
-            "validation_total_loss",
-            val_loss,
-            on_step=False,
-            on_epoch=True,
-            prog_bar=False,
-            sync_dist=self._use_sync_dist(),
-        )
-        self.log_metrics(batch, predictions, 'validation')
-        
-        # Collect outputs for epoch-end processing
+        row_metrics = [] if row is not None else None
+        val_loss = self.calculate_loss(batch, predictions, "validation", row_metrics=row_metrics)
+        # Both the checkpoint monitor and its filename use the same loss.
+        for name in ("validation/total_loss", "validation_total_loss"):
+            self._epoch_metric(name, val_loss, row_metrics)
+        self.log_metrics(batch, predictions, "validation", row_metrics=row_metrics)
+
         outputs_pred, outputs_target = self._labelled_arrays(batch, predictions)
-                
-        step_output = {'pred': outputs_pred, 'target': outputs_target}
+        step_output = {"pred": outputs_pred, "target": outputs_target}
+        self._record_energy_unit(batch, step_output)
+        if row is not None:
+            step_output.update(row=row, local_step=batch_idx, metrics=row_metrics)
         self.validation_step_outputs.append(step_output)
         return step_output
 
@@ -370,7 +403,7 @@ class Model(pl.LightningModule):
 
     def on_validation_epoch_end(self) -> None:
         try:
-            gathered = self._gather_step_outputs(list(self.validation_step_outputs))
+            gathered = self._gather_evaluation_outputs(self.validation_step_outputs)
             if (
                 not self.trainer.sanity_checking
                 and self._is_global_zero()
@@ -440,7 +473,13 @@ class Model(pl.LightningModule):
         self._collect_test_output(batch, step_output)
         return step_output
 
+    def _record_energy_unit(self, batch, output):
+        reference = getattr(self.output_module, "overlap_reference", None)
+        if reference is not None:
+            output["reference_unit"] = reference.objective_input_unit(batch)
+
     def _collect_test_output(self, batch, output):
+        self._record_energy_unit(batch, output)
         if hasattr(batch, "hamgnn_export_row"):
             output["row"] = int(batch.hamgnn_export_row.item())
             output["local_step"] = len(self.test_step_outputs)
@@ -456,31 +495,35 @@ class Model(pl.LightningModule):
     def on_test_epoch_start(self) -> None:
         self.test_step_outputs.clear()
 
+    def _gather_evaluation_outputs(self, outputs):
+        """Log per-crystal metrics from the same unique rows used for plots and exports."""
+        gathered = self._gather_step_outputs(list(outputs))
+        if not gathered or "row" not in gathered[0]:
+            return gathered
+
+        # Undo rank-major gathering, keeping the first occurrence even when
+        # a later sampler copy has different random k-points.
+        by_row = {}
+        for step in sorted(gathered, key=lambda item: item["local_step"]):
+            by_row.setdefault(step["row"], step)
+        unique = [by_row[i] for i in sorted(by_row)]
+
+        # Each rank has the same unique structures after the gather.
+        metrics = {}
+        for step in unique:
+            for name, value in step.get("metrics", ()):
+                metrics.setdefault(name, []).append(value)
+        for name, values in metrics.items():
+            self.log(name, float(np.mean(values)), on_step=False, on_epoch=True,
+                     batch_size=1, sync_dist=False)
+        return unique
+
     def on_test_epoch_end(self) -> None:
         """Process and log test results at the end of testing."""
         try:
-            test_step_outputs = self._gather_step_outputs(list(self.test_step_outputs))
-
+            test_step_outputs = self._gather_evaluation_outputs(self.test_step_outputs)
             if not test_step_outputs:
                 return
-
-            if "row" in test_step_outputs[0]:
-                # Undo rank-major gathering. The distributed sampler pads the
-                # last step, so keep the first sample even with random k-points.
-                by_row = {}
-                for step in sorted(test_step_outputs, key=lambda item: item["local_step"]):
-                    by_row.setdefault(step["row"], step)
-                test_step_outputs = [by_row[i] for i in sorted(by_row)]
-
-                # Every rank now holds the same unique structures. Avoid another
-                # collective and give each real test row one vote.
-                metrics = {}
-                for step in test_step_outputs:
-                    for name, value in step.get("metrics", ()):
-                        metrics.setdefault(name, []).append(value)
-                for name, values in metrics.items():
-                    self.log(name, float(np.mean(values)), on_step=False, on_epoch=True,
-                             batch_size=1, sync_dist=False)
 
             geometry_only = test_step_outputs[0]["target"] is None
             if any((step["target"] is None) != geometry_only for step in test_step_outputs):
@@ -492,6 +535,15 @@ class Model(pl.LightningModule):
             log_dir = self.trainer.logger.log_dir
             os.makedirs(log_dir, exist_ok=True)
         
+            if "reference_unit" in test_step_outputs[0]:
+                # One graph per test step, now in split order without sampler padding.
+                metadata = dict(reference_unit=[step["reference_unit"] for step in test_step_outputs],
+                                residual_unit=self.output_module.overlap_reference.residual_unit)
+                if "hamiltonian" in test_step_outputs[0]["pred"]:
+                    rows = [len(step["pred"]["hamiltonian"]) for step in test_step_outputs]
+                    metadata["hamiltonian_offsets"] = np.cumsum([0] + rows, dtype=np.int64)
+                np.savez(os.path.join(log_dir, "reference_units.npz"), **metadata)
+
             if "band_rows" in test_step_outputs[0]:
                 offsets = np.cumsum([0] + [step["band_rows"] for step in test_step_outputs], dtype=np.int64)
                 k_vecs = np.stack([step["k_vecs"] for step in test_step_outputs])
@@ -714,6 +766,18 @@ class Model(pl.LightningModule):
         mode : str
             Current mode ('validation' or 'test')
         """
+        reference = getattr(self.output_module, "overlap_reference", None)
+
+        def combine(kind, field):
+            arrays = []
+            for step in step_outputs:
+                array = step[kind][field]
+                if reference is not None:
+                    scale = reference.objective_scale(step["reference_unit"])
+                    array = _in_objective_unit(array, field, scale)
+                arrays.append(array)
+            return np.concatenate(arrays)
+
         for loss_dict in self.losses:
             if "target" in loss_dict:
                 pred_key = loss_dict["prediction"]
@@ -724,8 +788,8 @@ class Model(pl.LightningModule):
                     continue
                 
                 # Concatenate predictions and targets from all batches
-                pred = np.concatenate([out['pred'][pred_key] for out in step_outputs])
-                target = np.concatenate([out['target'][target_key] for out in step_outputs])
+                pred = combine('pred', pred_key)
+                target = combine('target', target_key)
                 
                 # Prepare data for plotting
                 plot_pred, plot_target = self._prepare_data_for_scatter_plot(pred, target)
@@ -748,6 +812,7 @@ class Model(pl.LightningModule):
         log_dir : str
             Directory to save the arrays
         """
+        written = set()
         # The test step already selected the prediction and target arrays.
         for field, prefix in (("pred", "prediction"), ("target", "target")):
             if test_outputs[0][field] is None:
@@ -755,4 +820,21 @@ class Model(pl.LightningModule):
             for name in test_outputs[0][field]:
                 if all(name in step[field] for step in test_outputs):
                     values = np.concatenate([step[field][name] for step in test_outputs])
-                    np.save(os.path.join(log_dir, f"{prefix}_{name}.npy"), values)
+                    filename = f"{prefix}_{name}.npy"
+                    np.save(os.path.join(log_dir, filename), values)
+                    written.add(filename)
+
+        if getattr(self.output_module, "overlap_reference", None) is not None:
+            # A reused logger directory may contain labels or bands from an earlier
+            # test. Retire only known reference arrays after the new writes succeed.
+            managed = {
+                f"{prefix}_{name}.npy"
+                for prefix in ("prediction", "target")
+                for name in ("hamiltonian", "band_energy", "band_gap")
+            }
+            if "band_rows" not in test_outputs[0]:
+                managed.update(("prediction_band_offsets.npy", "prediction_k_vecs.npy"))
+            for filename in managed - written:
+                path = os.path.join(log_dir, filename)
+                if os.path.isfile(path) and not os.path.islink(path):
+                    os.remove(path)

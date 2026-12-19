@@ -660,14 +660,24 @@ training subset before the first forward.
 - For custom graphs, supply floating-point spin labels `Hon` and `Hoff` with
   shapes `[atoms, 2, nao_max**2]` and `[edges, 2, nao_max**2]`, or omit both.
   Each cell may be `[3, 3]` or `[1, 3, 3]`. Use the same layout within a batch.
+  Supply physical overlap blocks `Son` and `Soff` as single-channel arrays
+  of shape `[rows, nao_max**2]` or `[rows, 1, nao_max**2]`. Omitting both
+  uses the geometry overlap for band calculations. Each graph must have
+  the correct number of rows before batching. Active entries must be finite
+  and Hermitian, including the transpose relation between reverse images.
+  The solver uses the reconstructed Hamiltonian's precision.
 - To skip fitting, replace the mapping with, for example,
   `{mode: fixed, coefficient: 0.25, unit: eV}`. The example is illustrative.
   The coefficient uses `unit` (default `eV`). The network learns corrections
   in `residual_unit` (default `Hartree`, matching the OpenMX packer). For older
   checkpoints without this field, set it to the original training data unit.
-  The graph's `reference_unit` specifies the units of H0, H_SCF, the reconstructed
-  prediction and its matrix loss inputs. Use one unit per batch. One Hartree
-  is 27.211386245988 eV.
+  The graph's `reference_unit` specifies the units of H0, H_SCF and the
+  reconstructed prediction. Use one unit per batch. Different batches may
+  use different units. For energy losses, metrics and scatter plots, the
+  model converts both predictions and targets to the checkpoint's
+  `residual_unit` before reduction. Choose loss weights in that unit.
+  For instance, an MAE in Hartree needs a factor of 27.211386245988 to
+  express it in eV. An MAE already in eV needs a factor of 1.
 - The reference is untapered by default. Set, for example,
   `taper: {width: 1.0, radii: {6: 3.0, 8: 3.5}}` inside the mapping to switch
   offsite blocks smoothly to zero over the last `width` before the sum of
@@ -680,13 +690,22 @@ training subset before the first forward.
 - For inference pack with `reference_only: true` as well, then run the
   checkpoint in test mode on the geometry-only dataset. Keep labelled and
   unlabelled batches separate.
-- Reference test loaders use one crystal per batch. The default Hamiltonian
-  MAE averages over active matrix entries in both spins, including onsite
-  blocks and directed pairs. Test reports average these values equally over
-  unique crystals, excluding distributed sampler padding. Component logs
+- Reference validation and test loaders use one crystal per batch. The
+  default Hamiltonian MAE averages over active matrix entries in both spins,
+  including onsite blocks and directed pairs. Both stages average equally over
+  unique crystals, excluding distributed sampler padding. This includes
+  `validation/total_loss` for checkpoint selection. Use the supplied data
+  module for distributed evaluation. Standalone validation with the standard
+  distributed sampler also supports one crystal per batch. Component logs
   use separate keys such as `test/loss/L1Loss_hamiltonian` and
   `test/metric/L1Loss_hamiltonian`. Only `test/total_loss` applies the
   configured loss weights.
+- Prediction and target arrays retain each graph's units. Load
+  `reference_units.npz` for the per-crystal `reference_unit`, checkpoint
+  `residual_unit` and cumulative `hamiltonian_offsets`. Use consecutive
+  offsets to slice each crystal's rows before converting units. A new test
+  export in the same log directory removes obsolete Hamiltonian, gap and
+  band files produced by the reference exporter.
 - With `calculate_band_energy: true`, labelled and unlabelled tests save the
   same prediction files even when the loss list omits band energy. Target
   files follow the configured losses. In `prediction_band_energy.npy`,

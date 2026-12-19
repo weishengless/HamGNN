@@ -253,7 +253,7 @@ def _validated_split_indices(splits, dataset_length, *, reference_enabled=False)
     return tuple(result)
 
 
-class _IndexedTestGraphs(Dataset):
+class _IndexedEvaluationGraphs(Dataset):
     """Mark the original row before Lightning distributes and pads the split."""
     def __init__(self, graphs):
         self.graphs = graphs
@@ -491,58 +491,19 @@ class graph_data_module(pl.LightningDataModule):
                     
                     print(f"The split index has been saved to {self.split_file}")
 
-            # Create an appropriate type of dataset
-            if stage == 'fit' or stage is None:
-                if use_lmdb:
-                    # Processing LMDB with LMDBGraphDataset
-                    
-                    print("Create training and validation datasets from LMDB")
-                    self.train_data = LMDBGraphDataset(
-                        self.dataset_input, indices=train_indices, 
-                        transform=self.transform, preload=self.preload,
-                        cache_size=self.cache_size
-                    )
-                    self.val_data = LMDBGraphDataset(
-                        self.dataset_input, indices=val_indices, 
-                        transform=self.transform, preload=self.preload,
-                        cache_size=self.cache_size
-                    )
-                elif use_npz:
-                    # Processing NPZ files using NPZGraphDataset
-                    
-                    print("Create training and validation datasets from NPZ")
-                    self.train_data = NPZGraphDataset(
-                        self.dataset_input, indices=train_indices, 
-                        transform=self.transform, preload=self.preload,
-                        cache_size=self.cache_size
-                    )
-                    self.val_data = NPZGraphDataset(
-                        self.dataset_input, indices=val_indices, 
-                        transform=self.transform, preload=self.preload,
-                        cache_size=self.cache_size
-                    )
-                else:
-                    # Using Subset to Process Regular Lists
-                    self.train_data = Subset(self.dataset, indices=train_indices)
-                    self.val_data = Subset(self.dataset, indices=val_indices)
+            def partition(indices):
+                if not (use_lmdb or use_npz):
+                    return Subset(self.dataset, indices=indices)
+                dataset = LMDBGraphDataset if use_lmdb else NPZGraphDataset
+                return dataset(self.dataset_input, indices=indices, transform=self.transform,
+                               preload=self.preload, cache_size=self.cache_size)
 
-            if stage == 'test' or stage is None:
-                if use_lmdb:
-                    print("Create a test dataset from LMDB")
-                    self.test_data = LMDBGraphDataset(
-                        self.dataset_input, indices=test_indices, 
-                        transform=self.transform, preload=self.preload,
-                        cache_size=self.cache_size
-                    )
-                elif use_npz:
-                    print("Create a test dataset from NPZ")
-                    self.test_data = NPZGraphDataset(
-                        self.dataset_input, indices=test_indices, 
-                        transform=self.transform, preload=self.preload,
-                        cache_size=self.cache_size
-                    )
-                else:
-                    self.test_data = Subset(self.dataset, indices=test_indices)
+            if stage in ("fit", None):
+                self.train_data = partition(train_indices)
+            if stage in ("fit", "validate", None):
+                self.val_data = partition(val_indices)
+            if stage in ("test", None):
+                self.test_data = partition(test_indices)
 
     @contextmanager
     def reference_train_data(self):
@@ -597,44 +558,24 @@ class graph_data_module(pl.LightningDataModule):
         return DataLoader(self.train_data, **loader_kwargs)
     
     def val_dataloader(self):
-        loader_kwargs = {
-            'batch_size': self.val_batch_size,
-            'pin_memory': True,
-            'shuffle': False,
-        }
-        
-        # Add data loading performance related parameters
-        loader_kwargs.update({
-            'num_workers': self.num_workers,
-            'prefetch_factor': self.prefetch_factor if self.num_workers > 0 else None,
-            'persistent_workers': self.persistent_workers if self.num_workers > 0 else False
-        })
-        
-        return DataLoader(self.val_data, **loader_kwargs)
-    
+        return self._evaluation_dataloader(self.val_data, self.val_batch_size)
+
     def test_dataloader(self):
-        loader_kwargs = {
-            'batch_size': self.test_batch_size,
-            'pin_memory': True,
-            'shuffle': False,
-        }
-        
-        # Add data loading performance related parameters
-        loader_kwargs.update({
-            'num_workers': self.num_workers,
-            'prefetch_factor': self.prefetch_factor if self.num_workers > 0 else None,
-            'persistent_workers': self.persistent_workers if self.num_workers > 0 else False
-        })
-        
-        dataset = self.test_data
+        return self._evaluation_dataloader(self.test_data, self.test_batch_size)
+
+    def _evaluation_dataloader(self, dataset, batch_size):
         if self._uses_reference():
-            # Give every structure one vote in serial and distributed metrics,
-            # and keep both spin spectra together even for unequal band counts.
-            loader_kwargs["batch_size"] = 1
+            # Give each crystal one vote, keeping both spin spectra together.
+            batch_size = 1
             if getattr(getattr(self, "trainer", None), "world_size", 1) > 1:
-                dataset = _IndexedTestGraphs(dataset)
-        return DataLoader(dataset, **loader_kwargs)
-        
+                dataset = _IndexedEvaluationGraphs(dataset)
+        return DataLoader(
+            dataset, batch_size=batch_size, pin_memory=True, shuffle=False,
+            num_workers=self.num_workers,
+            prefetch_factor=self.prefetch_factor if self.num_workers > 0 else None,
+            persistent_workers=self.persistent_workers if self.num_workers > 0 else False,
+        )
+
     def save_split(self, split_file):
         """
         Save current dataset split to file

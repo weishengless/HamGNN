@@ -78,7 +78,16 @@ def _working_unit(data):
         independent = False
     if independent is not True:
         raise ValueError("independent geometry inputs required (h0_independent=True)")
-    unit = getattr(data, "reference_unit", None)
+    return _graph_unit(data)
+
+
+def _graph_unit(data, default=None):
+    count = getattr(data, "num_graphs", 1)
+    if isinstance(data, Mapping):
+        count = data.get("num_graphs", count)
+        unit = data.get("reference_unit", default)
+    else:
+        unit = getattr(data, "reference_unit", default)
     if isinstance(unit, (list, tuple)):
         if not unit or len(unit) != count or any(u != unit[0] for u in unit):
             raise ValueError("expected a single reference_unit throughout the batch")
@@ -307,6 +316,18 @@ class OverlapReference(nn.Module):
     def residual_scale(self, data):
         """Convert the learned correction from checkpoint to graph units."""
         return _EV[self.residual_unit] / _EV[_working_unit(data)]
+
+    def objective_input_unit(self, batch):
+        """Read the graph unit without repeating the device-side independence check.
+
+        Standalone criteria may receive only precomputed tensors, already in
+        checkpoint units. The physical head and fit always require explicit units.
+        """
+        return _graph_unit(batch, default=self.residual_unit)
+
+    def objective_scale(self, unit):
+        """Convert physical energy operands to the checkpoint's training unit."""
+        return _EV[unit] / _EV[self.residual_unit]
 
     def blocks(self, data, *, envelope=None):
         """Return [N,1,nao²] and [E,1,nao²] in the graph's energy unit."""

@@ -219,7 +219,7 @@ def _export_model(tmp_path, world_size, bands=False):
     dm.setup("test")
     output = torch.nn.Module()
     output.derivative = False
-    output.overlap_reference = OverlapReference("fixed", 0.)
+    output.overlap_reference = OverlapReference("fixed", 0., residual_unit="eV")
     output.calculate_band_energy = bands
     model = Model(torch.nn.Identity(), output, [], [])
     dm.trainer = model.trainer = SimpleNamespace(
