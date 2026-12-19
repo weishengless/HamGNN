@@ -14,7 +14,7 @@ import copy
 from typing import Dict, Any, Optional, Union
 from easydict import EasyDict
 
-from ..utils.losses import parse_metric_func
+from ..utils.losses import parse_metric_func, validate_reference_objectives
 
 """
 Default configuration parameters.
@@ -223,6 +223,8 @@ def load_config(config_file_path: Optional[str] = None) -> EasyDict:
     # YAML accepts integer keys, whereas EasyDict requires attribute names.
     ref = config_copy["output_nets"]["HamGNN_out"].get("overlap_reference")
     if isinstance(ref, dict):
+        objectives = config_copy.get("losses_metrics") or {}
+        validate_reference_objectives(objectives.get("losses"), objectives.get("metrics"))
         for options, key in ((ref, "basis_overrides"), (ref.get("taper"), "radii")):
             if isinstance(options, dict) and isinstance(options.get(key), dict):
                 normalized = {str(k): v for k, v in options[key].items()}

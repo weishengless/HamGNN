@@ -69,13 +69,10 @@ def test_joint_filling_and_both_spin_targets(reciprocal):
     psi = batch.wavefunction.reshape(2, 2, 5, 5).abs()
     torch.testing.assert_close(psi[0, 0], torch.eye(5))
     torch.testing.assert_close(psi[1, 0], torch.eye(5)[[1, 0, 2, 3, 4]])
-    for key in ("wavefunction", "band_gap"):
-        loss = dict(prediction=key, target=key, metric=torch.nn.L1Loss(), loss_weight=1.)
-        module = Model(torch.nn.Identity(), model, [loss], [])
-        actual = module.calculate_loss(batch, output, "training", row_metrics=[])
-        expected = (output[key] - batch[key]).abs().mean()
-        assert expected > 0
-        torch.testing.assert_close(actual, expected)
+    loss = dict(prediction="band_gap", target="band_gap", metric=torch.nn.L1Loss(), loss_weight=1.)
+    module = Model(torch.nn.Identity(), model, [loss], [])
+    actual = module.calculate_loss(batch, output, "training", row_metrics=[])
+    torch.testing.assert_close(actual, (output["band_gap"] - batch.band_gap).abs().mean())
 
 
 def test_ragged_reciprocal_export_and_full_basis():

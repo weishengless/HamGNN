@@ -161,6 +161,7 @@ def prepare_dataset(config):
     is_test_mode = (config.setup.stage == 'test')
     
     # Initialize the graph dataset module
+    head = getattr(getattr(config, "output_nets", None), "HamGNN_out", None)
     graph_dataset = graph_data_module(
         dataset=graph_data_path, 
         train_ratio=train_ratio, 
@@ -172,7 +173,8 @@ def prepare_dataset(config):
         preload=preload,
         cache_size=cache_size,
         test_mode=is_test_mode,
-        data_format=data_format
+        data_format=data_format,
+        reference_enabled=getattr(head, "overlap_reference", None) is not None,
     )
     
     return graph_dataset

@@ -545,7 +545,7 @@ This section provides detailed explanations of the parameter modules and paramet
 | `losses[].loss_weight` | float | Loss function weight | `27.211` (Hamiltonian), `0.27211` (band energy) |
 | `losses[].metric` | string | Loss calculation method | `mae` (mean absolute error), optional `mse` (mean squared error), `rmse` (root mean squared error), `cosine_similarity`, `sum_zero`, or `euclidean_loss` |
 | `losses[].prediction` | string | Prediction output | `hamiltonian`, `band_energy`, or other task-specific targets |
-| `losses[].target` | string | Target data | `hamiltonian`, `band_energy`, `band_gap`, `overlap`, `peak`, `hamiltonian_imag`, or `wavefunction` |
+| `losses[].target` | string | Target data | `hamiltonian`, `band_energy`, `band_gap`, `overlap`, `peak`, `hamiltonian_imag`, or `wavefunction` (unsupported with `overlap_reference`) |
 | `metrics` | list | List of evaluation metric definitions | Usually the same as losses |
 
 ### optim_params (Optimizer Parameters)
@@ -577,7 +577,7 @@ This section provides detailed explanations of the parameter modules and paramet
 | `symmetrize` | boolean | Whether to apply Hermitian constraints to Hamiltonian | `true` |
 | `calculate_band_energy` | boolean | Whether to calculate bands for band training | `false` (primary training), `true` (secondary training) |
 | `num_k` | integer | Number of k-points used for band calculation | `5` |
-| `band_num_control` | integer, dictionary, or null | Controls the number of orbitals considered in band calculation | `8` (VBM±8 bands), `dict` (specifies basis number for each atom type), `null` (all bands) |
+| `band_num_control` | integer, dictionary, or null | Controls which bands enter the band-energy loss and export | `8` (half-width of the band window), `dict` (band counts by atom type), `null` (all bands). For [polarized reference models](#independent-collinear-openmx-reference), use `null` for edge supervision. |
 | `k_path` | list, string, or null | k-space path for band structure calculation; `auto` = auto-generate based on crystal symmetry | `null` (generate random k-points) |
 | `soc_switch` | boolean | Whether to fit SOC Hamiltonian | `false` |
 | `soc_basis` | string | SOC basis type | `'so3'` (SO(3)), `'su2'` (SU(2)) |
@@ -654,7 +654,12 @@ training subset before the first forward.
 
 - An explicit split archive must contain `train_idx`, `val_idx` and `test_idx`.
   Use disjoint, one-dimensional arrays of unique zero-based indices within the
-  dataset. Empty splits are allowed.
+  dataset. Empty splits are allowed. Legacy runs with the reference disabled
+  may repeat training indices to oversample structures. Bounds and split
+  isolation checks apply in both modes.
+- For custom graphs, supply floating-point spin labels `Hon` and `Hoff` with
+  shapes `[atoms, 2, nao_max**2]` and `[edges, 2, nao_max**2]`, or omit both.
+  Each cell may be `[3, 3]` or `[1, 3, 3]`. Use the same layout within a batch.
 - To skip fitting, replace the mapping with, for example,
   `{mode: fixed, coefficient: 0.25, unit: eV}`. The example is illustrative.
   The coefficient uses `unit` (default `eV`). The network learns corrections
@@ -674,9 +679,17 @@ training subset before the first forward.
   Select complete shells. The graph, head and checkpoint must agree.
 - For inference pack with `reference_only: true` as well, then run the
   checkpoint in test mode on the geometry-only dataset. Keep labelled and
-  unlabelled batches separate. Distributed tests count each graph once in
-  both metrics and exports, even if a sampler pads the final batch.
-- Reference band tests use one crystal per batch. In `prediction_band_energy.npy`,
+  unlabelled batches separate.
+- Reference test loaders use one crystal per batch. The default Hamiltonian
+  MAE averages over active matrix entries in both spins, including onsite
+  blocks and directed pairs. Test reports average these values equally over
+  unique crystals, excluding distributed sampler padding. Component logs
+  use separate keys such as `test/loss/L1Loss_hamiltonian` and
+  `test/metric/L1Loss_hamiltonian`. Only `test/total_loss` applies the
+  configured loss weights.
+- With `calculate_band_energy: true`, labelled and unlabelled tests save the
+  same prediction files even when the loss list omits band energy. Target
+  files follow the configured losses. In `prediction_band_energy.npy`,
   each crystal's spin-up rows precede its spin-down rows. Slice crystal `i`
   using `offsets[i]:offsets[i+1]` from `prediction_band_offsets.npy`. Its
   k-points are row `i` of `prediction_k_vecs.npy`.
@@ -684,11 +697,25 @@ training subset before the first forward.
   across both spins before band windowing. If the occupied or empty edge is
   unavailable, the gap is NaN and `band_gap_valid` is false. Band export
   still works. Requesting a loss or metric for that gap raises an error.
+- **For polarized band-edge supervision, set `band_num_control: null` under
+  `output_nets.HamGNN_out`** to keep the full spectrum. With reciprocal
+  export disabled, an integer selects a window in each spin around the same
+  half-filling index `ceil(N/2)` for `N` valence electrons. Its half-width
+  is capped at that index. This keeps prediction and target rows aligned by
+  spin and band index, but can omit a true band edge from `band_energy` even
+  when `band_gap` is correct. For example, with two occupied spin-up states,
+  `band_num_control: 1` keeps the lowest two bands of each spin. If the
+  third spin-up band is the conduction edge, the window omits it.
 - For reciprocal batches with different basis sizes, `orbital_counts` and
   `band_counts` give the unpadded dimensions per crystal. The head stacks all
   spin-up crystals before all spin-down crystals in `HK` and `wavefunction`.
   `SK` and `dSK` are shared across spins. Without overlap derivatives, `dSK`
   is `None`.
+- Complex wavefunctions remain available from the head for analysis.
+  Independent phases and rotations within degenerate subspaces make raw
+  component errors ambiguous. Reference configurations reject `wavefunction`
+  as a loss or metric field. Use `hamiltonian`, `band_energy` or a valid
+  `band_gap` for supervision.
 - Tabulated H0 and Sg carry no position derivatives. Computing physical forces
   or couplings also requires the geometry response of the reference and basis.
 

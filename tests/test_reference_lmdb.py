@@ -133,7 +133,8 @@ def test_distributed_export_reorders_and_removes_padding(tmp_path):
     ("train_idx", [0, -1], "0 <= index"),
     ("val_idx", [3], "0 <= index"),
     ("test_idx", [0, 0], "duplicate"),
-    ("train_idx", [1, 1], "duplicate"),
+    ("val_idx", [2, 2], "duplicate"),
+    ("train_idx", [1, 1, 2], "disjoint"),
     ("train_idx", [1, 2], "disjoint"),
     ("test_idx", [1], "disjoint"),
     ("test_idx", [2], "disjoint"),
@@ -154,6 +155,40 @@ def test_explicit_split_rejects_invalid_rows_in_all_partitions(tmp_path, key, in
     dm = graph_data_module([graph(i) for i in range(3)], split_file=str(split))
     with pytest.raises(ValueError, match=error):
         dm.setup("fit")
+
+
+def test_legacy_training_repeats_are_not_allowed_in_reference_scan(tmp_path):
+    from hamgnn.main import prepare_dataset
+
+    path = str(tmp_path / "graphs.npz")
+    split = str(tmp_path / "indices.npz")
+    np.savez(path, graph={i: graph(i) for i in range(4)})
+    np.savez(split, train_idx=[0, 0, 1], val_idx=[2], test_idx=[3])
+    config = SimpleNamespace(
+        setup=SimpleNamespace(stage="fit"),
+        dataset_params=SimpleNamespace(graph_data_path=path, split_file=split, preload=3,
+                                       train_ratio=.5, val_ratio=.25, test_ratio=.25,
+                                       batch_size=3, num_workers=0),
+        output_nets=SimpleNamespace(HamGNN_out=SimpleNamespace(overlap_reference=None)),
+    )
+    legacy = prepare_dataset(config)
+    legacy.setup("fit")
+    assert legacy.train_data.indices == [0, 0, 1]
+    assert sorted(next(iter(legacy.train_dataloader())).Hon[:, 0, 0].tolist()) == [0., 0., 1.]
+    with pytest.raises(ValueError, match="train_idx contains duplicate"):
+        with legacy.reference_train_data():
+            pytest.fail("repeated rows reached the reference scan")
+
+    # The CLI has the option before a trainer is attached. A custom Lightning
+    # loop may instead provide it through the output head during setup.
+    head = config.output_nets.HamGNN_out
+    head.overlap_reference = {"mode": "fit"}
+    custom = graph_data_module(path, split_file=split, preload=3)
+    custom.trainer = SimpleNamespace(lightning_module=SimpleNamespace(output_module=head))
+    for dm in (prepare_dataset(config), custom):
+        dm.transform = lambda g: pytest.fail("duplicate row reached preload")
+        with pytest.raises(ValueError, match="train_idx contains duplicate"):
+            dm.setup("fit")
 
 
 @pytest.mark.parametrize("fmt", ["npz", "lmdb"])
@@ -214,9 +249,11 @@ def test_band_export_is_crystal_major_with_offsets_and_k_points(tmp_path, world_
     np.testing.assert_array_equal(k[:, 0, 0], [0, 1, 2])
 
 
-def test_reference_serial_matrix_export_keeps_batch_size(tmp_path):
+def test_reference_serial_matrix_evaluation_uses_one_structure_per_batch(tmp_path):
     model, dm = _export_model(tmp_path, 1)
-    assert dm.test_dataloader().batch_size == 2
+    loader = dm.test_dataloader()
+    assert loader.batch_size == 1
+    assert [batch.num_graphs for batch in loader] == [1, 1, 1]
     model.output_module.overlap_reference = None
     model.output_module.calculate_band_energy = True
     assert dm.test_dataloader().batch_size == 2
@@ -250,8 +287,8 @@ def test_distributed_labelled_metrics_exclude_sampler_copies(tmp_path, monkeypat
     assert not logs
     monkeypatch.setattr(model, "_gather_step_outputs", lambda _: gathered)
     model.on_test_epoch_end()
-    assert logs == pytest.approx({"test/L1Loss_hamiltonian": 1., "test/total_loss": 2.,
-                                  "test/MSELoss_hamiltonian": 5. / 3})
+    assert logs == pytest.approx({"test/loss/L1Loss_hamiltonian": 1., "test/total_loss": 2.,
+                                  "test/metric/MSELoss_hamiltonian": 5. / 3})
     np.testing.assert_array_equal(np.load(tmp_path / "target_hamiltonian.npy")[:, 0, 0], [0., 1., 2.])
 
 

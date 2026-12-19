@@ -18,6 +18,7 @@ from torch.nn import functional as F
 import lightning.pytorch as pl
 from typing import List, Dict, Union, Callable, Optional, Any
 
+from ..utils.losses import RMSELoss, validate_reference_objectives
 from ..utils.visualization import scatter_plot
 
 
@@ -88,6 +89,8 @@ class Model(pl.LightningModule):
         super().__init__()
         self.representation = representation
         self.output_module = output
+        if getattr(output, "overlap_reference", None) is not None:
+            validate_reference_objectives(losses, validation_metrics)
         self.losses = losses
         self.metrics = validation_metrics
         
@@ -204,10 +207,55 @@ class Model(pl.LightningModule):
                 targets[spec["target"]] = target.detach().cpu().numpy()
         return outputs, targets
 
+    def _criterion_value(self, batch, predictions, spec, *, loss):
+        """Use the same valid-entry denominator for reference losses and metrics."""
+        fn = spec["metric"]
+        inputs = self._criterion_inputs(batch, predictions, spec)
+        # Also guard custom loops that replace the configured objective after setup.
+        reference = getattr(self.output_module, "overlap_reference", None)
+        if reference is not None and any(torch.is_tensor(x) and x.is_complex() for x in inputs):
+            validate_reference_objectives([spec])
+        value = fn(*inputs)
+        field = spec["prediction"].lower()
+        if "target" not in spec:
+            return value
+        if reference is None:
+            # Preserve the original loss-only sparsity correction for legacy heads.
+            if loss and field in ("hamiltonian", "hamiltonian_real", "hamiltonian_imag"):
+                value = value * predictions.get("sparsity_ratio", 1.)
+            return value
+        if field != "hamiltonian":
+            return value
+
+        # The head zeros inactive rows/columns of both tensors before reduction.
+        # Count valid sites and directed pairs without allocating a dense mask.
+        rms = isinstance(fn, RMSELoss)
+        if not rms and not (isinstance(fn, (nn.L1Loss, nn.MSELoss)) and fn.reduction == "mean"):
+            return value
+        if "reference_orbitals" in batch and "edge_index" in batch:
+            n = batch["reference_orbitals"].sum(dim=1)
+            src, dst = batch["edge_index"]
+            active = n.square().sum() + (n[src] * n[dst]).sum()
+            # Each block contains the same active orbitals for both spin channels.
+            # Counts can exceed the FP16 range even for modest supercells.
+            ratio = inputs[0].numel() / (active * inputs[0].size(1))
+        else:
+            ratio = predictions.get("sparsity_ratio", 1.)
+        return value * (ratio ** 0.5 if rms else ratio)
+
+    def _criterion_key(self, mode, kind, spec):
+        fn = spec["metric"]
+        name = getattr(fn, "name", type(fn).__name__.split(".")[-1])
+        if getattr(self.output_module, "overlap_reference", None) is not None:
+            mode = f"{mode}/{kind}"
+        return f"{mode}/{name}_{spec['prediction']}"
+
     def _epoch_metric(self, name, value, row_metrics):
-        """Defer distributed reference test logs until sampler copies are removed."""
+        """Give each test crystal one vote, deferring DDP logs until deduplication."""
         if row_metrics is None:
-            self.log(name, value, on_step=False, on_epoch=True, sync_dist=self._use_sync_dist())
+            reference_test = name.startswith("test/") and getattr(self.output_module, "overlap_reference", None) is not None
+            self.log(name, value, on_step=False, on_epoch=True, sync_dist=self._use_sync_dist(),
+                     batch_size=1 if reference_test else None)
         else:
             row_metrics.append((name, float(value.detach()) if torch.is_tensor(value) else value))
 
@@ -234,23 +282,10 @@ class Model(pl.LightningModule):
         total_loss = torch.tensor(0.0, device=self.device)
         
         for loss_dict in self.losses:
-            loss_fn = loss_dict["metric"]
-            
-            component_loss = loss_fn(*self._criterion_inputs(batch, predictions, loss_dict))
-            if "target" in loss_dict:
-                # Apply sparsity correction if available and applicable
-                if ('sparsity_ratio' in predictions and 
-                    loss_dict["prediction"].lower() in ['hamiltonian', 'hamiltonian_real', 'hamiltonian_imag']):
-                    sparsity_ratio = predictions['sparsity_ratio']
-                    component_loss = component_loss * sparsity_ratio
-                
-            # Weight and add the loss component
+            component_loss = self._criterion_value(batch, predictions, loss_dict, loss=True)
             total_loss += loss_dict["loss_weight"] * component_loss
-            
-            # Log the individual loss component
-            loss_name = getattr(loss_fn, "name", type(loss_fn).__name__.split(".")[-1])
-            self._epoch_metric(f"{mode}/{loss_name}_{loss_dict['prediction']}", component_loss, row_metrics)
-            
+            self._epoch_metric(self._criterion_key(mode, "loss", loss_dict), component_loss, row_metrics)
+
         return total_loss
 
     def training_step(self, batch: Dict[str, torch.Tensor], batch_idx: int) -> torch.Tensor:
@@ -378,21 +413,23 @@ class Model(pl.LightningModule):
         else:
             predictions = self(batch)
         
-        if getattr(self.output_module, "overlap_reference", None) is not None and "Hon" not in batch:
-            arrays = {k: predictions[k].detach().cpu().numpy()
-                      for k in ("hamiltonian", "band_energy") if predictions.get(k) is not None}
-            step_output = {"pred": arrays, "target": None, "processed_values": processed_values}
-            self._collect_test_output(batch, step_output)
-            return step_output
+        reference = getattr(self.output_module, "overlap_reference", None)
+        if reference is not None and "Hon" not in batch:
+            outputs_pred, outputs_target, row_metrics = {}, None, None
+        else:
+            row_metrics = [] if hasattr(batch, "hamgnn_export_row") else None
+            test_loss = self.calculate_loss(batch, predictions, 'test', row_metrics=row_metrics)
+            self._epoch_metric("test/total_loss", test_loss, row_metrics)
+            self.log_metrics(batch, predictions, "test", row_metrics=row_metrics)
+            outputs_pred, outputs_target = self._labelled_arrays(batch, predictions)
 
-        row_metrics = [] if hasattr(batch, "hamgnn_export_row") else None
-        test_loss = self.calculate_loss(batch, predictions, 'test', row_metrics=row_metrics)
-        self._epoch_metric("test/total_loss", test_loss, row_metrics)
-        self.log_metrics(batch, predictions, "test", row_metrics=row_metrics)
-        
-        # Collect outputs for epoch-end processing
-        outputs_pred, outputs_target = self._labelled_arrays(batch, predictions)
-                
+        # Physical reference predictions are test products even when they
+        # have no corresponding loss. Targets and plots remain loss-driven.
+        if reference is not None:
+            for name in ("hamiltonian", "band_energy"):
+                if name not in outputs_pred and predictions.get(name) is not None:
+                    outputs_pred[name] = predictions[name].detach().cpu().numpy()
+
         step_output = {
             'pred': outputs_pred,
             'target': outputs_target,
@@ -461,15 +498,10 @@ class Model(pl.LightningModule):
                 np.save(os.path.join(log_dir, "prediction_band_offsets.npy"), offsets)
                 np.save(os.path.join(log_dir, "prediction_k_vecs.npy"), k_vecs)
 
+            self._save_predictions_and_targets(test_step_outputs, log_dir)
             if geometry_only:
-                for name in test_step_outputs[0]["pred"]:
-                    values = np.concatenate([step["pred"][name] for step in test_step_outputs])
-                    np.save(os.path.join(log_dir, f"prediction_{name}.npy"), values)
                 return
 
-            # Save predictions and targets
-            self._save_predictions_and_targets(test_step_outputs, log_dir)
-        
             # Generate and log scatter plots
             self._plot_prediction_vs_target(test_step_outputs, mode='test')
         
@@ -521,15 +553,8 @@ class Model(pl.LightningModule):
             Current mode ('validation' or 'test')
         """
         for metric_dict in self.metrics:
-            metric_fn = metric_dict["metric"]
-            
-            metric_value = metric_fn(*self._criterion_inputs(batch, predictions, metric_dict)).detach().item()
-                
-            # Get metric name
-            metric_name = getattr(metric_fn, "name", type(metric_fn).__name__.split(".")[-1])
-            
-            # Log the metric
-            self._epoch_metric(f"{mode}/{metric_name}_{metric_dict['prediction']}", metric_value, row_metrics)
+            value = self._criterion_value(batch, predictions, metric_dict, loss=False)
+            self._epoch_metric(self._criterion_key(mode, "metric", metric_dict), value.detach().item(), row_metrics)
 
     def configure_optimizers(self) -> tuple[list[optim.Optimizer], list[Dict]]:
         """
@@ -723,19 +748,11 @@ class Model(pl.LightningModule):
         log_dir : str
             Directory to save the arrays
         """
-        for loss_dict in self.losses:
-            if "target" in loss_dict:
-                pred_key = loss_dict["prediction"]
-                target_key = loss_dict["target"]
-                
-                # Skip if this prediction or target isn't in the outputs
-                if not all(pred_key in out['pred'] and target_key in out['target'] for out in test_outputs):
-                    continue
-                
-                # Concatenate predictions and targets from all batches
-                pred = np.concatenate([out['pred'][pred_key] for out in test_outputs])
-                target = np.concatenate([out['target'][target_key] for out in test_outputs])
-                
-                # Save to disk
-                np.save(os.path.join(log_dir, f'prediction_{pred_key}.npy'), pred)
-                np.save(os.path.join(log_dir, f'target_{target_key}.npy'), target)
+        # The test step already selected the prediction and target arrays.
+        for field, prefix in (("pred", "prediction"), ("target", "target")):
+            if test_outputs[0][field] is None:
+                continue
+            for name in test_outputs[0][field]:
+                if all(name in step[field] for step in test_outputs):
+                    values = np.concatenate([step[field][name] for step in test_outputs])
+                    np.save(os.path.join(log_dir, f"{prefix}_{name}.npy"), values)

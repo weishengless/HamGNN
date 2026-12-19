@@ -1808,8 +1808,9 @@ class HamGNNPlusPlusOut(nn.Module):
                    reciprocal space matrices depending on the export_reciprocal_values parameter.
         """
         source_indices, target_indices = crystal_data.edge_index
-        lattice_vectors = crystal_data.cell  # shape: (batch_size, 3, 3)
-        batch_size = lattice_vectors.shape[0]
+        # A custom PyG batch can stack cells as [3B, 3]. Use the same
+        # per-structure counts that split the orbital and Hamiltonian rows.
+        batch_size = len(crystal_data.node_counts)
 
         # Create orbital validity mask based on atomic numbers
         atomic_orbital_mask = torch.zeros((99, self.nao_max)).type_as(crystal_data.z)
@@ -3093,6 +3094,14 @@ class HamGNNPlusPlusOut(nn.Module):
                 raise ValueError("overlap_reference cannot use legacy H0 or label alignment")
             if ('Hon' in data) != ('Hoff' in data) or ('Son' in data) != ('Soff' in data):
                 raise ValueError("provide both onsite and offsite blocks or omit both")
+            if 'Hon' in data:
+                # Reject missing spin axes before masked_fill can broadcast atom
+                # or edge rows into the two spin channels, even after a reload.
+                for name, rows in (("Hon", len(data.z)), ("Hoff", data.edge_index.size(1))):
+                    block = data[name]
+                    shape = (rows, 2, self.nao_max**2)
+                    if not torch.is_tensor(block) or not block.is_floating_point() or block.shape != shape:
+                        raise ValueError(f"invalid {name}, expected float blocks {shape}")
 
         # Data format compatibility handling
         if 'H0_u' in data:
@@ -3823,15 +3832,16 @@ class HamGNNPlusPlusOut(nn.Module):
 
                 # Calculate band structure if requested
                 if self.calculate_band_energy:
-                    if reference is not None and 'Son' not in data:
-                        # A label-free graph still has the physical geometry overlap.
+                    spectral_data = data
+                    if reference is not None:
+                        # Preserve PyG's original cell layout for unbatching.
                         spectral_data = copy.copy(data)
-                        spectral_data.Son, spectral_data.Soff = data.Sgon, data.Sgoff
-                    else:
-                        spectral_data = data
+                        spectral_data.cell = data.cell.reshape(len(data.node_counts), 3, 3)
+                        if 'Son' not in data:
+                            spectral_data.Son, spectral_data.Soff = data.Sgon, data.Sgoff
+                    lattice_vectors = spectral_data.cell
                     k_vectors = []
                     for idx in range(data.batch[-1] + 1):
-                        lattice_vectors = data.cell
 
                         # Generate k-point path based on configuration
                         if isinstance(self.k_path, list):

@@ -238,8 +238,8 @@ class NPZGraphDataset(Dataset):
 
         return data
 
-def _validated_split_indices(splits, dataset_length):
-    """Reject aliases and overlap before any split can preload a graph."""
+def _validated_split_indices(splits, dataset_length, *, reference_enabled=False):
+    """Reject invalid rows and split overlap before preloading any graphs."""
     seen = set()
     result = []
     for key in ("train_idx", "val_idx", "test_idx"):
@@ -254,7 +254,9 @@ def _validated_split_indices(splits, dataset_length):
             raise ValueError(f"{key} entries must satisfy 0 <= index < {dataset_length}")
         rows = indices.tolist()
         unique = set(rows)
-        if len(unique) != len(rows):
+        # Legacy training may oversample. Reference statistics count each
+        # training structure once, and held-out rows must always be unique.
+        if (key != "train_idx" or reference_enabled) and len(unique) != len(rows):
             raise ValueError(f"{key} contains duplicate indices")
         if not seen.isdisjoint(unique):
             raise ValueError("train, validation and test indices must be disjoint")
@@ -297,7 +299,8 @@ class graph_data_module(pl.LightningDataModule):
                  persistent_workers: bool = True,
                  preload: int = 0,
                  test_mode: bool = False,
-                 data_format: str = 'auto'):
+                 data_format: str = 'auto',
+                 reference_enabled: bool = False):
         super(graph_data_module, self).__init__()
         self.dataset_input = dataset
         self.train_ratio = train_ratio
@@ -315,6 +318,14 @@ class graph_data_module(pl.LightningDataModule):
         self.preload = preload
         self.test_mode = test_mode
         self.data_format = data_format
+        self.reference_enabled = reference_enabled
+
+    def _uses_reference(self):
+        # The CLI knows this before attaching a trainer. Custom Lightning
+        # callers may only expose the option through the attached head.
+        trainer = getattr(self, "trainer", None)
+        output = getattr(getattr(trainer, "lightning_module", None), "output_module", None)
+        return self.reference_enabled or getattr(output, "overlap_reference", None) is not None
         
     def prepare_data(self):
         """Prepare data - Verify the accessibility of the validation dataset"""
@@ -467,7 +478,7 @@ class graph_data_module(pl.LightningDataModule):
                     raise ValueError("split file must be a .npz archive")
                 with split_data:
                     train_indices, val_indices, test_indices = _validated_split_indices(
-                        split_data, dataset_length
+                        split_data, dataset_length, reference_enabled=self._uses_reference()
                     )
             else:
                 print("Create a new dataset split")
@@ -549,8 +560,12 @@ class graph_data_module(pl.LightningDataModule):
     def reference_train_data(self):
         """Read the unsampled training split without leaving LMDB open before workers start."""
         train = self.train_data
-        if hasattr(train, "indices") and hasattr(self.val_data, "indices"):
-            if set(train.indices).intersection(self.val_data.indices):
+        if hasattr(train, "indices"):
+            # A custom loop may request a reference scan after legacy setup.
+            unique = set(train.indices)
+            if len(unique) != len(train.indices):
+                raise ValueError("train_idx contains duplicate indices")
+            if not unique.isdisjoint(getattr(self.val_data, "indices", ())):
                 raise ValueError("overlap_reference requires disjoint train and validation indices")
         if not isinstance(train, LMDBGraphDataset):
             yield train
@@ -624,16 +639,12 @@ class graph_data_module(pl.LightningDataModule):
         })
         
         dataset = self.test_data
-        trainer = getattr(self, "trainer", None)
-        output = getattr(getattr(trainer, "lightning_module", None), "output_module", None)
-        if getattr(output, "overlap_reference", None) is not None:
-            distributed = trainer.world_size > 1
-            if distributed:
+        if self._uses_reference():
+            # Give every structure one vote in serial and distributed metrics,
+            # and keep both spin spectra together even for unequal band counts.
+            loader_kwargs["batch_size"] = 1
+            if getattr(getattr(self, "trainer", None), "world_size", 1) > 1:
                 dataset = _IndexedTestGraphs(dataset)
-            # The head returns all up bands, then all down bands, per batch.
-            # One crystal keeps both spins adjacent even for unequal band counts.
-            if distributed or getattr(output, "calculate_band_energy", False):
-                loader_kwargs["batch_size"] = 1
         return DataLoader(dataset, **loader_kwargs)
         
     def save_split(self, split_file):
