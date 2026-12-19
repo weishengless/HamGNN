@@ -35,10 +35,15 @@ class BernsteinRadialBasisFunctions(nn.Module):
         pass
 
     def forward(self, r):
-        x = torch.log(r/self.cutoff)
-        x = self.logc + self.n*x + self.v*torch.log(-torch.expm1(x))
-        rbf = cutoff_function(r, self.cutoff) * torch.exp(x)
-        return rbf 
+        # Broadcast one distance per edge against all Bernstein channels.
+        r = r.reshape(-1, 1)
+        x = r / self.cutoff
+        # A neighbor list may retain edges at or past the cutoff. Avoid
+        # evaluating singular logs even on rows that will be multiplied by 0.
+        u = torch.where((x > 0) & (x < 1), x, 0.5)
+        log_basis = self.logc + self.n * torch.log(u) + self.v * torch.log1p(-u)
+        basis = torch.where(x == 0, self.n == 0, torch.exp(log_basis))
+        return cutoff_function(r, self.cutoff) * basis.to(r)
 
 """
 computes radial basis functions with exponential Bernstein polynomials
@@ -67,11 +72,14 @@ class ExponentialBernsteinRadialBasisFunctions(nn.Module):
         nn.init.constant_(self._alpha,  softplus_inverse(self.ini_alpha))
 
     def forward(self, r):
-        alpha = F.softplus(self._alpha)
-        x = -alpha*r
-        x = self.logc + self.n*x + self.v*torch.log(-torch.expm1(x))
-        rbf = cutoff_function(r, self.cutoff) * torch.exp(x)
-        return rbf 
+        r = r.reshape(-1, 1)
+        x = -F.softplus(self._alpha) * r
+        # At zero, exp(x) = 1 and only the channel with v = 0 survives.
+        # Keep expm1 for short distances where 1 - exp(x) loses precision.
+        u = torch.where(x < 0, x, -1.)
+        log_basis = self.logc + self.n * u + self.v * torch.log(-torch.expm1(u))
+        basis = torch.where(x == 0, self.v == 0, torch.exp(log_basis))
+        return cutoff_function(r, self.cutoff) * basis.to(r)
 
 
 """
@@ -92,9 +100,10 @@ class ExponentialGaussianRadialBasisFunctions(nn.Module):
         nn.init.constant_(self._alpha,  softplus_inverse(self.ini_alpha))
 
     def forward(self, r):
-        alpha = F.softplus(self._alpha)
-        rbf = cutoff_function(r, self.cutoff) * torch.exp(-self.width*(torch.exp(-alpha*r)-self.center)**2)
-        return rbf 
+        r = r.reshape(-1, 1)
+        x = torch.exp(-F.softplus(self._alpha) * r)
+        basis = torch.exp(-self.width * (x - self.center).square())
+        return cutoff_function(r, self.cutoff) * basis.to(r)
 
 
 """

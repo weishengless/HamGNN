@@ -48,8 +48,11 @@ def test_saturated_odd_response_and_two_flat_derivatives():
 
 def test_select_images_in_output_order_and_preserve_input():
     data = sample()
+    data.edge_index = data.edge_index.int()
     before = data.clone()
     g = graphs(data, [5, 0, 4, 1])
+    assert g.environment.edge_index.dtype == g.output.edge_index.dtype == torch.long
+    assert data.edge_index.dtype == torch.int32
     assert g.output.inv_edge_idx.tolist() == [2, 3, 0, 1]
     assert g.output.cell_shift[:, 0].tolist() == [1, 0, -1, 0]
     assert g.environment.hamgnn_message_envelope.tolist() == [1.] * 6
@@ -65,6 +68,28 @@ def test_select_images_in_output_order_and_preserve_input():
 def test_reject_broken_output_mapping(bad):
     with pytest.raises(ValueError):
         graphs(sample(), bad)
+
+
+@pytest.mark.parametrize("rows", [[0, 1], list(range(6))])
+def test_reject_duplicate_environment_image_even_when_unselected(rows):
+    data = sample()
+    data.cell_shift[4:] = 0
+    data.nbr_shift[4:] = 0
+    with pytest.raises(ValueError, match="duplicate directed periodic edge"):
+        graphs(data, rows)
+
+
+@pytest.mark.parametrize("batched", [False, True])
+def test_check_cartesian_shifts_against_supplied_cell(batched):
+    data = sample()
+    cell = torch.tensor([[3., .5, 0.], [0., 4., 0.], [0., 0., 5.]])
+    data.cell = cell[None] if batched else cell
+    data.nbr_shift = data.cell_shift.float() @ cell
+    graphs(data, [0, 1, 4, 5])  # same atoms, distinct images
+    # The two shifts still cancel, but they describe the wrong lattice.
+    data.nbr_shift[4:, 1] = 0
+    with pytest.raises(ValueError, match="nbr_shift"):
+        graphs(data, [0, 1])
 
 
 def test_different_pair_and_environment_limits():
@@ -154,17 +179,22 @@ def test_removing_zero_pair_leaves_onsites_and_other_bonds_unchanged():
         collinear_blocks(h, all_edges, features, m)
 
 
-def test_real_convolutions_drop_environment_edge_at_cutoff():
+def representation(channels="4x0e+2x1o+2x2e", *, lite_mode=False, use_kan=False):
     from easydict import EasyDict
     from hamgnn.config.config_parsing import config_default_representation_nets
     from hamgnn.models.hamgnn_conv import HamGNNConvE3
 
-    torch.manual_seed(19)
     config = EasyDict(deepcopy(config_default_representation_nets))
     config.HamGNN_pre.update(dict(cutoff=4., num_types=10, num_layers=2, num_radial=5,
-                                  radial_MLP=[8], irreps_node_features="4x0e+2x1o+2x2e",
+                                  radial_MLP=[8], irreps_node_features=channels,
+                                  lite_mode=lite_mode, use_kan=use_kan,
                                   irreps_edge_sh="0e+1o+2e", legacy_edge_update=False))
-    model = HamGNNConvE3(config)
+    return HamGNNConvE3(config)
+
+
+def test_real_convolutions_drop_environment_edge_at_cutoff():
+    torch.manual_seed(19)
+    model = representation()
     data = sample(4.)
     data.pos.requires_grad_(True)
     both = graphs(data, [0, 1, 4, 5])
@@ -177,6 +207,70 @@ def test_real_convolutions_drop_environment_edge_at_cutoff():
     a["node_attr"].square().sum().backward()
     assert torch.isfinite(data.pos.grad).all()
     assert "node_features" not in data
+
+
+def test_single_graph_message_gate_is_active_inside_radial_cutoff():
+    torch.manual_seed(23)
+    model = representation()
+    data = sample(3.)
+    rows = torch.arange(6)
+    both = graphs(data, rows.tolist(), single_graph=True)
+    keep = [0, 1, 4, 5]
+    reduced = graphs(data, keep).output
+    fewer = graphs(reduced, list(range(4)), single_graph=True)
+    # PAO support is 3 but the representation cutoff is 4. The radial
+    # features on the removed pair are still nonzero in the control.
+    control = both.environment.clone()
+    del control.hamgnn_message_envelope
+    a, b = model(both.environment), model(fewer.environment)
+    torch.testing.assert_close(a["node_attr"], b["node_attr"])
+    torch.testing.assert_close(a["edge_attr"][keep], b["edge_attr"])
+    assert not torch.equal(model(control)["node_attr"], a["node_attr"])
+
+    # Only the gate depends on the radii. The derivative at 2.5 must reach
+    # the convolution even without evaluating the Hamiltonian head.
+    radii = torch.full((3,), 1.5, requires_grad=True)
+    inside = prepare_graphs(sample(2.5), rows, radii, 4., 1., single_graph=True)
+    loss = model(inside.environment)["node_attr"].square().sum()
+    grad, = torch.autograd.grad(loss, radii)
+    assert torch.isfinite(grad).all() and grad[2] != 0
+
+
+@pytest.mark.parametrize("lite_mode,use_kan", [(False, False), (True, False), (True, True)])
+def test_real_head_after_last_environment_pair_disappears(lite_mode, use_kan):
+    from e3nn import o3
+    from hamgnn.models.hamgnn_output import HamGNNPlusPlusOut
+
+    torch.manual_seed(29)
+    channels = "14x0e+16x1o+5x1e+4x2o+11x2e+4x3o+1x3e+1x4e"
+    model = representation(channels, lite_mode=lite_mode, use_kan=use_kan)
+    irreps = o3.Irreps(channels)
+    head = HamGNNPlusPlusOut(irreps, irreps, nao_max=14, ham_only=True, soc_switch=False,
+                             spin_constrained=True, collinear_spin=True, calculate_sparsity=False)
+
+    def evaluate(edges):
+        data = Data(
+            z=torch.tensor([6, 8]), node_counts=torch.tensor([2]),
+            batch=torch.zeros(2, dtype=torch.long),
+            pos=torch.tensor([[0., 0., 0.], [3., 0., 0.]], requires_grad=True),
+            edge_index=torch.tensor([[0, 1], [1, 0]])[:, :edges],
+            inv_edge_idx=torch.tensor([1, 0])[:edges],
+            cell_shift=torch.zeros(edges, 3, dtype=torch.long),
+            nbr_shift=torch.zeros(edges, 3),
+        )
+        g = prepare_graphs(data, torch.arange(edges), torch.full((2,), 1.5),
+                           4., 1., single_graph=True)
+        h = continuous_collinear(model, head, g, torch.tensor([.5, -.5]), saturation=1.)
+        assert h.shape == (2 + edges, 2, 196)
+        assert torch.isfinite(h).all() and torch.count_nonzero(h[2:]) == 0
+        grad, = torch.autograd.grad(h[:2].square().sum(), data.pos, allow_unused=True)
+        return h[:2].detach(), torch.zeros_like(data.pos) if grad is None else grad
+
+    retained, at_cutoff = evaluate(2)
+    isolated, outside = evaluate(0)
+    torch.testing.assert_close(isolated, retained)
+    torch.testing.assert_close(at_cutoff, torch.zeros_like(at_cutoff))
+    torch.testing.assert_close(outside, at_cutoff)
 
 
 def test_native_head_parity_inside_plateau_and_spin_reversal():

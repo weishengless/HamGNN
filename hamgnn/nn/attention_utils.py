@@ -100,7 +100,7 @@ class AttentionHeadsToVector(nn.Module):
             ValueError: If the sum of `head_sizes` does not match `input_dim` of the input tensor.
         """
         # Extract the dimensions of the input tensor.
-        batch_size, num_heads, input_dim = x.shape
+        _, _, input_dim = x.shape
 
         # Ensure the total size of all attention heads matches the input tensor's last dimension.
         if sum(self.head_sizes) != input_dim:
@@ -112,9 +112,9 @@ class AttentionHeadsToVector(nn.Module):
         # Split the input tensor along the last dimension based on head_sizes.
         split_tensors = torch.split(x, self.head_sizes, dim=2)
 
-        # Reshape each split tensor to flatten the attention heads into a single vector per batch.
-        # Use `contiguous()` to ensure the tensor's memory layout is consistent.
-        flattened_tensors = [sub_tensor.contiguous().view(batch_size, -1) for sub_tensor in split_tensors]
+        # Flatten only feature dimensions. An empty edge list has no rows
+        # from which view(0, -1) could infer the per-head width.
+        flattened_tensors = [sub_tensor.flatten(1) for sub_tensor in split_tensors]
 
         # Concatenate the flattened tensors along the last dimension to produce the output.
         return torch.cat(flattened_tensors, dim=1)

@@ -57,7 +57,8 @@ def prepare_graphs(data, rows: Tensor, radii: Tensor, cutoff: float, width: floa
     `radii` contains one orbital radius per atom. All lengths use the units
     of `data.pos`. Pass the representation's radial cutoff as `cutoff`.
     In single-graph mode data must already contain just the PAO edges.
-    The caller is responsible for supplying complete neighbor lists.
+    The caller supplies complete neighbor lists with each directed periodic
+    image exactly once. If supplied, `data.cell` stores lattice vectors as rows.
     """
     if not 0 < width <= cutoff < float("inf"):
         raise ValueError("require 0 < width <= cutoff < infinity")
@@ -66,8 +67,9 @@ def prepare_graphs(data, rows: Tensor, radii: Tensor, cutoff: float, width: floa
         raise ValueError("expected exactly one structure")
     if radii.shape != (n,) or not torch.isfinite(radii).all() or (radii <= 0).any():
         raise ValueError("expected a finite positive radius per atom")
-    if data.edge_index.ndim != 2 or data.edge_index.size(0) != 2:
-        raise ValueError("expected a directed [2, E] edge index")
+    if (data.edge_index.ndim != 2 or data.edge_index.size(0) != 2
+            or data.edge_index.dtype not in (torch.int32, torch.long)):
+        raise ValueError("expected a directed integer [2, E] edge index")
     if (data.edge_index < 0).any() or (data.edge_index >= n).any():
         raise ValueError("edge index outside the structure")
     src, dst = data.edge_index
@@ -86,6 +88,18 @@ def prepare_graphs(data, rows: Tensor, radii: Tensor, cutoff: float, width: floa
             and torch.equal(data.cell_shift[inv], -data.cell_shift)
             and torch.allclose(data.nbr_shift[inv], -data.nbr_shift)):
         raise ValueError("reverse edges must use opposite periodic images")
+    # Even unselected edges contribute to the convolution before PAO selection.
+    keys = torch.cat((data.edge_index.T.long(), data.cell_shift.long()), dim=1)
+    if len(torch.unique(keys, dim=0)) != e:
+        raise ValueError("duplicate directed periodic edge in the environment")
+    cell = getattr(data, "cell", None)
+    if cell is not None:
+        if (not isinstance(cell, Tensor) or cell.shape not in ((3, 3), (1, 3, 3))
+                or not torch.isfinite(cell).all()):
+            raise ValueError("expected one finite 3 by 3 cell")
+        expected = data.cell_shift.double() @ cell.reshape(3, 3).double()
+        if not torch.allclose(data.nbr_shift.double(), expected, atol=1e-6, rtol=1e-6):
+            raise ValueError("nbr_shift must equal cell_shift @ cell")
     rank = torch.full_like(inv, -1)
     rank[rows] = torch.arange(len(rows), device=rows.device)
     reverse = rank[inv[rows]]
@@ -103,7 +117,9 @@ def prepare_graphs(data, rows: Tensor, radii: Tensor, cutoff: float, width: floa
     limit = support if single_graph else cutoff
     env, out = copy(data), copy(data)
     env.hamgnn_message_envelope = _even(_quintic((limit - length) / width), inv)
-    out.edge_index = data.edge_index[:, rows]
+    # Scatter operations require int64 even when input indices fit in int32.
+    env.edge_index = data.edge_index.long()
+    out.edge_index = env.edge_index[:, rows]
     out.cell_shift = data.cell_shift[rows]
     out.nbr_shift = data.nbr_shift[rows]
     out.inv_edge_idx = reverse
