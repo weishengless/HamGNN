@@ -24,6 +24,9 @@ import math
 from tqdm import tqdm
 from collections import OrderedDict
 
+from ..utils.reference_layout import derivative_rows
+
+
 class LMDBGraphDataset(Dataset):
     """
     LMDB graph data loader based on regular Dataset implementation
@@ -276,17 +279,37 @@ def collate_reference_graphs(graphs):
             block = getattr(data, key, None)
             if torch.is_tensor(block) and block.ndim == 3 and block.size(1) == 1:
                 data[key] = block[:, 0]
+
+        # PyG chooses its concatenation rules from the first graph. Keep one
+        # integer count per crystal and Cartesian components on the last axis.
+        if "node_counts" in data:
+            count = data.node_counts
+            if torch.is_tensor(count) and count.shape in ((), (1,)):
+                count = count.item()
+            if (isinstance(count, bool) or not isinstance(count, (int, np.integer))
+                    or count != len(data.z)):
+                raise ValueError("node_counts must match the number of atoms in each graph")
+            data.node_counts = torch.tensor([int(count)], dtype=torch.long, device=data.z.device)
+        if derivatives:
+            d = data.reference_orbitals.size(1)
+            for key, rows in (("dSon", len(data.z)), ("dSoff", data.edge_index.size(1))):
+                data[key] = derivative_rows(data[key], key, rows, d)
         prepared.append(data)
 
     # PyG workers preallocate shared output using the first graph's dtype.
-    # Resolve precision per field before concatenation, including Sg used as S.
-    for key in ("Son", "Soff", "Sgon", "Sgoff", "dSon", "dSoff", "Hon0", "Hoff0", "Hon", "Hoff"):
+    # Include spin inputs: rounding spin_length can flip the magnetic atom mask.
+    for key in ("Son", "Soff", "Sgon", "Sgoff", "dSon", "dSoff", "Hon0", "Hoff0", "Hon", "Hoff",
+                "spin_length", "spin_vec"):
         blocks = [data[key] for data in prepared if key in data]
         if not blocks:
             continue
         if len(blocks) != len(prepared):
             raise ValueError(f"provide {key} for all crystals in a batch or none")
-        if any(not torch.is_tensor(x) or not x.is_floating_point() for x in blocks):
+        if key in ("spin_length", "spin_vec"):
+            # Custom graphs may store collinear directions or moments as integers.
+            if any(not torch.is_tensor(x) or x.is_complex() for x in blocks):
+                raise ValueError(f"{key} must contain real-valued tensors")
+        elif any(not torch.is_tensor(x) or not x.is_floating_point() for x in blocks):
             raise ValueError(f"{key} must contain floating-point blocks")
         dtype = blocks[0].dtype
         for block in blocks[1:]:
