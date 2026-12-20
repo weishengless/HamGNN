@@ -179,11 +179,18 @@ def prepare_graphs(data, rows: Tensor, radii: Tensor, cutoff: float, width: floa
     return PairGraphs(env, out, rows.clone(), radii, cutoff, width, single_graph)
 
 
-def _exchange(graph, spin, j_on, j_off):
-    """Vectorized learned-weight, collinear J sums, preserving the head's cell convention."""
+def _exchange(graph, spin, j_on, j_off, *, exchange_mode="cell"):
+    """Accumulate weighted collinear exchange on the directed PAO graph."""
     src, dst = graph.edge_index
     local = j_on * spin[:, None]
     outgoing = torch.zeros_like(local).index_add(0, src, j_off * spin[dst, None])
+    at_source = local + outgoing
+    if exchange_mode == "periodic":
+        # Every edge represents a physical image of a periodic moment. Its
+        # translation label can change when an atom is wrapped into the cell.
+        incoming = torch.zeros_like(local).index_add(0, dst, j_off * spin[src, None])
+        return at_source + incoming, at_source[src] + (local + incoming)[dst]
+
     # An incoming contribution belongs to a specific destination AND image.
     # Only zero-cell terms also reach the onsite block.
     keys = torch.cat((dst[:, None], graph.cell_shift.long()), dim=1)
@@ -192,16 +199,22 @@ def _exchange(graph, spin, j_on, j_off):
     incoming.index_add_(0, group, j_off * spin[src, None])
     zero = (graph.cell_shift == 0).all(dim=1)
     center = torch.zeros_like(local).index_add(0, dst[zero], j_off[zero] * spin[src[zero], None])
-    at_source = local + outgoing
     return at_source + center, at_source[src] + local[dst] * zero[:, None] + incoming[group]
 
 
-def collinear_blocks(head, graphs: PairGraphs, features, spin: Tensor) -> Tensor:
+def collinear_blocks(head, graphs: PairGraphs, features, spin: Tensor, *,
+                     exchange_mode: str = "cell") -> Tensor:
     """Assemble the PAO blocks given environment features and signed spin coefficients.
 
     Gate J before summing over neighbors and the entire offsite block after
     exchange. The last Hermitian projection covers both spin channels.
+    The default "cell" preserves the original head's grouping by lattice image.
+    "periodic" includes all directed images at both endpoints, assuming the
+    same collinear moment on all translations of each atom. Use the same
+    convention during training and inference.
     """
+    if exchange_mode not in ("cell", "periodic"):
+        raise ValueError("exchange_mode must be 'cell' or 'periodic'")
     if (not head.collinear_spin or not head.spin_constrained or head.soc_switch
             or not head.ham_only or head.calculate_band_energy or head.add_H0
             or head.zero_point_shift or head.add_quartic or not head.use_learned_weight):
@@ -229,7 +242,8 @@ def collinear_blocks(head, graphs: PairGraphs, features, spin: Tensor) -> Tensor
     j_off = head.construct_j_coupling_matrix(head.offsite_J_network(edge)).flatten(1)
     envelope = graphs.envelope
     gate = envelope.to(j_on)
-    on, off = _exchange(g, spin.to(j_on), j_on, j_off * gate[:, None])
+    on, off = _exchange(g, spin.to(j_on), j_on, j_off * gate[:, None],
+                        exchange_mode=exchange_mode)
     m_on, m_off = w_on * on, w_off * off
     sites = torch.stack((base_on + m_on, base_on - m_on), dim=1)
     bonds = torch.stack((base_off + m_off, base_off - m_off), dim=1) * gate[:, None, None]
@@ -256,11 +270,18 @@ def _finalize_collinear(head, data, sites, bonds, inv, envelope=None):
 
 
 def continuous_collinear(representation, head, graphs: PairGraphs,
-                         moments: Tensor, saturation: float) -> Tensor:
-    """Run an external HamGNNConvE3 and read out only its requested PAO pairs."""
+                         moments: Tensor, saturation: float, *,
+                         exchange_mode: str = "cell") -> Tensor:
+    """Run an external HamGNNConvE3 and read out only its requested PAO pairs.
+
+    Set exchange_mode="periodic" for image-independent exchange sums on
+    periodic crystals. The default is compatible with earlier checkpoints.
+    See collinear_blocks for the two conventions.
+    """
     if graphs.cutoff != representation.cutoff:
         raise ValueError("the envelope and representation cutoffs must agree")
     if representation.build_internal_graph:
         raise ValueError("use an external message graph")
     features = representation(graphs.environment)
-    return collinear_blocks(head, graphs, features, smooth_moment(moments, saturation))
+    return collinear_blocks(head, graphs, features, smooth_moment(moments, saturation),
+                            exchange_mode=exchange_mode)

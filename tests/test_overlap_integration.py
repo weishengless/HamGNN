@@ -168,6 +168,37 @@ def test_continuous_selected_image_taper_and_derivatives():
         collinear_blocks(model, selected, features(batch), torch.ones(2))
 
 
+def test_periodic_exchange_adds_tapered_reference_once():
+    torch.manual_seed(413)
+    batch = Batch.from_data_list([example(labels=False)])
+    batch.pos.requires_grad_()
+    rows = torch.tensor([3, 0, 2, 1])
+    pairs = prepare_graphs(batch, rows, torch.full((2,), 1.5), 4., 1.)
+    x = features(batch)
+    spin = torch.tensor([.75, -.25], requires_grad=True)
+    c = -.125
+    model = head(dict(mode="fixed", coefficient=c, unit="Hartree", taper=TAPER)).eval()
+    h = collinear_blocks(model, pairs, x, spin, exchange_mode="periodic")
+
+    # Reuse the same learned weights to isolate the geometry contribution.
+    model.overlap_reference = None
+    residual = collinear_blocks(model, pairs, x, spin, exchange_mode="periodic")
+    assert not torch.allclose(residual, collinear_blocks(model, pairs, x, spin))
+
+    # The two images at distances 2.5 and 1.5 have gates 1/2 and 1.
+    gate = torch.tensor([.5, 1., .5, 1.])[:, None, None]
+    on = batch.Hon0 + c * batch.Sgon[:, None]
+    off = batch.Hoff0[rows] + c * batch.Sgoff[rows, None]
+    torch.testing.assert_close(h, residual + torch.cat((on, gate * off)))
+
+    splitting = h[:, 0] - h[:, 1]
+    ds, = torch.autograd.grad(splitting.square().sum(), spin, retain_graph=True)
+    assert torch.isfinite(ds).all() and ds.abs().max() > 0
+    dr, = torch.autograd.grad(h[2, 0, 0] - residual[2, 0, 0], batch.pos)
+    slope = 1.875 * (.05 + c * .06)
+    torch.testing.assert_close(dr[:, 0], dr.new_tensor([-slope, slope]))
+
+
 def test_fit_split_and_lightning_checkpoint(tmp_path):
     import lightning.pytorch as pl
     from lightning.pytorch.loggers import CSVLogger
