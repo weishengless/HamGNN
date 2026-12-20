@@ -76,3 +76,84 @@ def test_legacy_export_leaves_other_files_untouched(tmp_path):
     step = {"pred": {"hamiltonian": np.ones((1, 1))}, "target": {}}
     model._save_predictions_and_targets([step], tmp_path)
     assert other.read_bytes() == b"keep"
+
+
+def export(directory, *, reference=True, labelled=False, bands=False):
+    output = torch.nn.Identity()
+    output.derivative = False
+    if reference:
+        output.overlap_reference = SimpleNamespace(residual_unit="Hartree")
+    model = Model(torch.nn.Identity(), output, [], [])
+    model.trainer = SimpleNamespace(logger=SimpleNamespace(log_dir=directory))
+    model._plot_prediction_vs_target = lambda *a, **kw: None
+    step = dict(pred={"hamiltonian": np.ones((3, 2, 169))}, target=None)
+    if labelled:
+        step["target"] = {"hamiltonian": np.full((3, 2, 169), 5. if reference else 7.)}
+    if reference:
+        step["reference_unit"] = "Hartree"
+    if bands:
+        step["pred"]["band_energy"] = np.ones((2, 2))
+        step.update(band_rows=2, k_vecs=np.ones((2, 3)))
+    model.test_step_outputs.append(step)
+    model.on_test_epoch_end()
+
+
+@pytest.mark.parametrize("previous_reference", [False, True])
+def test_geometry_export_preserves_legacy_targets(tmp_path, previous_reference):
+    if previous_reference:
+        export(tmp_path, labelled=True, bands=True)
+    export(tmp_path, reference=False, labelled=True)
+    legacy = tmp_path / "target_hamiltonian.npy"
+    original = legacy.read_bytes()
+    export(tmp_path)
+    assert legacy.read_bytes() == original
+    assert np.load(legacy)[0, 0, 0] == 7.
+    if previous_reference:
+        # A legacy run ended the earlier reference export's ownership.
+        assert (tmp_path / "prediction_band_offsets.npy").exists()
+
+
+def test_atomic_replacement_does_not_follow_output_links(tmp_path):
+    protected = tmp_path / "independent.npy"
+    np.save(protected, [42.])
+    outputs = ("prediction_hamiltonian.npy", "target_hamiltonian.npy", "prediction_band_energy.npy",
+               "prediction_band_offsets.npy", "prediction_k_vecs.npy", "reference_units.npz")
+    for name in outputs:
+        (tmp_path / name).symlink_to(protected)
+    export(tmp_path, labelled=True, bands=True)
+    np.testing.assert_array_equal(np.load(protected), [42.])
+    for name in outputs:
+        assert not (tmp_path / name).is_symlink()
+    assert np.load(tmp_path / "prediction_hamiltonian.npy").shape == (3, 2, 169)
+    np.testing.assert_array_equal(np.load(tmp_path / "prediction_band_offsets.npy"), [0, 2])
+    with np.load(tmp_path / "reference_units.npz") as metadata:
+        assert metadata["reference_unit"].tolist() == ["Hartree"]
+
+
+def test_refresh_preserves_modified_and_replaced_files(tmp_path):
+    export(tmp_path, labelled=True, bands=True)
+    target = tmp_path / "target_hamiltonian.npy"
+    target.write_bytes(b"other run")
+    offsets = tmp_path / "prediction_band_offsets.npy"
+    offsets.unlink()
+    offsets.symlink_to(target)
+    export(tmp_path)
+    assert target.read_bytes() == b"other run"
+    assert offsets.is_symlink()
+    assert not (tmp_path / "prediction_k_vecs.npy").exists()
+
+
+def test_failed_replacement_leaves_existing_array_and_no_temp_file(tmp_path, monkeypatch):
+    export(tmp_path, labelled=True)
+    original = (tmp_path / "prediction_hamiltonian.npy").read_bytes()
+    names = set(tmp_path.iterdir())
+
+    def fail(stream, values):
+        stream.write(b"partial")
+        raise OSError("interrupted export")
+
+    monkeypatch.setattr(np, "save", fail)
+    with pytest.raises(OSError, match="interrupted export"):
+        export(tmp_path)
+    assert (tmp_path / "prediction_hamiltonian.npy").read_bytes() == original
+    assert set(tmp_path.iterdir()) == names

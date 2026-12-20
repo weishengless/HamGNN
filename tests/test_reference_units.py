@@ -95,7 +95,7 @@ def test_mixed_units_plots_and_distributed_exports(tmp_path, monkeypatch):
             assert metadata["residual_unit"].item() == "Hartree"
             np.testing.assert_array_equal(metadata["hamiltonian_offsets"], [0, 3, 6, 9])
         for kind in ("prediction", "target") if labelled else ("prediction",):
-            for field in fields if labelled else fields[:2]:
+            for field in fields:
                 raw = np.load(logger.log_dir / f"{kind}_{field}.npy").reshape(3, -1)
                 assert raw[0].max() == pytest.approx(1. if kind == "prediction" else 3.)
                 np.testing.assert_allclose(raw[1], raw[0] * HARTREE_TO_EV, atol=1e-5)

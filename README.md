@@ -636,7 +636,8 @@ Matrix MAE/MSE against the physical target measures the error of the learned
 residual against `H_SCF - B`. Band losses and exports use the reconstructed
 Hamiltonian directly. Use the exported `prediction_hamiltonian.npy` as-is.
 The [collinear band reader](DFT_interfaces/openmx/band_cal.py) uses the graph's
-orbital mask and physical overlap, falling back to Sg on geometry-only graphs.
+orbital mask and physical overlap, falling back to Sg when both Son and Soff
+are absent. Supply both physical blocks together, with one channel each.
 It leaves energies on the original scale for these graphs. The uniform
 eigenvalue shift by c holds for f = 1 and Sg = S. A spatial taper generally
 breaks that identity.
@@ -690,6 +691,11 @@ training subset before the first forward.
 - For inference pack with `reference_only: true` as well, then run the
   checkpoint in test mode on the geometry-only dataset. Keep labelled and
   unlabelled batches separate.
+- The reference data module selects the overlap for each crystal before
+  batching. When some crystals lack physical overlap blocks, custom loaders
+  should use `hamgnn.data.graph_data.collate_reference_graphs` directly or
+  as the `collate_fn` of `torch.utils.data.DataLoader`. PyG can discard
+  optional fields missing from the first graph during ordinary collation.
 - Reference validation and test loaders use one crystal per batch. The
   default Hamiltonian MAE averages over active matrix entries in both spins,
   including onsite blocks and directed pairs. Both stages average equally over
@@ -703,12 +709,16 @@ training subset before the first forward.
 - Prediction and target arrays retain each graph's units. Load
   `reference_units.npz` for the per-crystal `reference_unit`, checkpoint
   `residual_unit` and cumulative `hamiltonian_offsets`. Use consecutive
-  offsets to slice each crystal's rows before converting units. A new test
-  export in the same log directory removes obsolete Hamiltonian, gap and
-  band files produced by the reference exporter.
+  offsets to slice each crystal's rows before converting units. In a reused
+  directory, cleanup removes only obsolete arrays recorded in the previous
+  `.hamgnn-reference-exports.json` whose file identity and timestamps still
+  match. Untracked files from older runs may remain. New outputs replace
+  their destination entries without writing through symbolic links.
 - With `calculate_band_energy: true`, labelled and unlabelled tests save the
-  same prediction files even when the loss list omits band energy. Target
-  files follow the configured losses. In `prediction_band_energy.npy`,
+  same prediction files even when the loss list omits band energy. A
+  configured gap loss also exports `prediction_band_gap.npy` with or
+  without labels. Target files follow the configured losses for labelled
+  data only. In `prediction_band_energy.npy`,
   each crystal's spin-up rows precede its spin-down rows. Slice crystal `i`
   using `offsets[i]:offsets[i+1]` from `prediction_band_offsets.npy`. Its
   k-points are row `i` of `prediction_k_vecs.npy`.

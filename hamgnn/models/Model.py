@@ -6,8 +6,12 @@
 Defines :class:`Model` with optimizers, losses, metrics, and distributed training hooks.
 """
 
+import json
 import os
-from contextlib import nullcontext
+import stat
+from contextlib import contextmanager, nullcontext
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 import numpy as np
 import pandas as pd
 import torch
@@ -21,6 +25,62 @@ from typing import List, Dict, Union, Callable, Optional, Any
 
 from ..utils.losses import RMSELoss, validate_reference_objectives
 from ..utils.visualization import scatter_plot
+
+
+@contextmanager
+def _atomic_output(path):
+    """Replace the destination entry itself, even if it is a link."""
+    stream = NamedTemporaryFile(dir=path.parent, delete=False)
+    try:
+        with stream:
+            yield stream
+        os.replace(stream.name, path)
+    finally:
+        Path(stream.name).unlink(missing_ok=True)
+
+
+def _file_identity(path):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if stat.S_ISREG(info.st_mode):
+        return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+    return None
+
+
+def _refresh_reference_exports(directory, written, reference):
+    """Retire only unchanged arrays owned by the last reference export."""
+    manifest = directory / ".hamgnn-reference-exports.json"
+    previous = {}
+    if _file_identity(manifest) is not None:
+        try:
+            record = json.loads(manifest.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            record = None
+        if isinstance(record, dict) and isinstance(record.get("arrays"), dict):
+            previous = record["arrays"]
+            if not reference:
+                # A legacy export ends the reference run's ownership.
+                manifest.unlink(missing_ok=True)
+    if not reference:
+        return
+
+    # Never interpret arbitrary paths from a manifest as deletion candidates.
+    managed = {
+        f"{prefix}_{name}.npy"
+        for prefix in ("prediction", "target")
+        for name in ("hamiltonian", "band_energy", "band_gap")
+    }
+    managed.update(("prediction_band_offsets.npy", "prediction_k_vecs.npy"))
+    current = {name: _file_identity(directory / name) for name in managed & written}
+    with _atomic_output(manifest) as stream:
+        stream.write(json.dumps({"arrays": current}).encode("utf-8"))
+    for name in managed.intersection(previous) - written:
+        path = directory / name
+        identity = _file_identity(path)
+        if identity is not None and identity == previous[name]:
+            path.unlink(missing_ok=True)
 
 
 def _in_objective_unit(value, field, scale):
@@ -449,6 +509,13 @@ class Model(pl.LightningModule):
         reference = getattr(self.output_module, "overlap_reference", None)
         if reference is not None and "Hon" not in batch:
             outputs_pred, outputs_target, row_metrics = {}, None, None
+            # Select the same physical entries as labelled exports, including
+            # the validity check for an explicitly requested band gap.
+            for spec in self.losses or ():
+                if "target" in spec:
+                    name = spec["prediction"]
+                    pred, = self._criterion_inputs(batch, predictions, {"prediction": name})
+                    outputs_pred[name] = pred.detach().cpu().numpy()
         else:
             row_metrics = [] if hasattr(batch, "hamgnn_export_row") else None
             test_loss = self.calculate_loss(batch, predictions, 'test', row_metrics=row_metrics)
@@ -542,13 +609,8 @@ class Model(pl.LightningModule):
                 if "hamiltonian" in test_step_outputs[0]["pred"]:
                     rows = [len(step["pred"]["hamiltonian"]) for step in test_step_outputs]
                     metadata["hamiltonian_offsets"] = np.cumsum([0] + rows, dtype=np.int64)
-                np.savez(os.path.join(log_dir, "reference_units.npz"), **metadata)
-
-            if "band_rows" in test_step_outputs[0]:
-                offsets = np.cumsum([0] + [step["band_rows"] for step in test_step_outputs], dtype=np.int64)
-                k_vecs = np.stack([step["k_vecs"] for step in test_step_outputs])
-                np.save(os.path.join(log_dir, "prediction_band_offsets.npy"), offsets)
-                np.save(os.path.join(log_dir, "prediction_k_vecs.npy"), k_vecs)
+                with _atomic_output(Path(log_dir) / "reference_units.npz") as stream:
+                    np.savez(stream, **metadata)
 
             self._save_predictions_and_targets(test_step_outputs, log_dir)
             if geometry_only:
@@ -566,7 +628,8 @@ class Model(pl.LightningModule):
                     for out in test_step_outputs
                     if out.get('processed_values') is not None
                 ])
-                np.save(os.path.join(log_dir, 'processed_values_epc_mat.npy'), processed_values)
+                with _atomic_output(Path(log_dir) / "processed_values_epc_mat.npy") as stream:
+                    np.save(stream, processed_values)
         finally:
             self.test_step_outputs.clear()
 
@@ -812,29 +875,26 @@ class Model(pl.LightningModule):
         log_dir : str
             Directory to save the arrays
         """
+        directory = Path(log_dir)
         written = set()
-        # The test step already selected the prediction and target arrays.
+
+        def save(filename, values):
+            with _atomic_output(directory / filename) as stream:
+                np.save(stream, values)
+            written.add(filename)
+
+        if "band_rows" in test_outputs[0]:
+            offsets = np.cumsum([0] + [step["band_rows"] for step in test_outputs], dtype=np.int64)
+            save("prediction_band_offsets.npy", offsets)
+            save("prediction_k_vecs.npy", np.stack([step["k_vecs"] for step in test_outputs]))
+
         for field, prefix in (("pred", "prediction"), ("target", "target")):
             if test_outputs[0][field] is None:
                 continue
             for name in test_outputs[0][field]:
                 if all(name in step[field] for step in test_outputs):
                     values = np.concatenate([step[field][name] for step in test_outputs])
-                    filename = f"{prefix}_{name}.npy"
-                    np.save(os.path.join(log_dir, filename), values)
-                    written.add(filename)
+                    save(f"{prefix}_{name}.npy", values)
 
-        if getattr(self.output_module, "overlap_reference", None) is not None:
-            # A reused logger directory may contain labels or bands from an earlier
-            # test. Retire only known reference arrays after the new writes succeed.
-            managed = {
-                f"{prefix}_{name}.npy"
-                for prefix in ("prediction", "target")
-                for name in ("hamiltonian", "band_energy", "band_gap")
-            }
-            if "band_rows" not in test_outputs[0]:
-                managed.update(("prediction_band_offsets.npy", "prediction_k_vecs.npy"))
-            for filename in managed - written:
-                path = os.path.join(log_dir, filename)
-                if os.path.isfile(path) and not os.path.islink(path):
-                    os.remove(path)
+        reference = getattr(self.output_module, "overlap_reference", None)
+        _refresh_reference_exports(directory, written, reference is not None)
