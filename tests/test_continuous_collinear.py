@@ -402,3 +402,20 @@ def test_reject_integer_positions_and_wrapped_inverse_images():
     d.cell_shift = d.cell_shift.byte()
     with pytest.raises(ValueError, match="reverse edges"):
         graphs(d, [0, 1])
+
+
+@pytest.mark.parametrize("early", [True, False])
+def test_reusing_periodic_topology_rebuilds_translation_gradients(early):
+    data = sample()
+    # The selected images have length 2.5, halfway through the PAO taper.
+    data.nbr_shift[4:, 0] = torch.tensor([-3.5, 3.5])
+    data.nbr_shift.requires_grad_(early)
+    pair = graphs(data, [5, 4])
+    data.nbr_shift.requires_grad_()
+
+    expected = torch.zeros_like(data.nbr_shift)
+    expected[4:, 0] = torch.tensor([1.875, -1.875])
+    for _ in range(2):
+        torch.testing.assert_close(pair.output.nbr_shift, data.nbr_shift[[5, 4]])
+        derivative, = torch.autograd.grad(pair.envelope.sum(), data.nbr_shift)
+        torch.testing.assert_close(derivative, expected)
