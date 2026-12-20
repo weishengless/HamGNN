@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Reference test runs may share a logger directory."""
+import json
 import multiprocessing
 import os
 from pathlib import Path
@@ -193,6 +194,66 @@ def test_geometry_retry_after_late_band_export_failure(tmp_path, monkeypatch, fa
     assert {p.name for p in tmp_path.glob("*.npy")} == {"prediction_hamiltonian.npy"}
     with np.load(tmp_path / "reference_units.npz") as metadata:
         assert metadata["reference_unit"].tolist() == ["Hartree"]
+
+
+@pytest.mark.parametrize("change", [
+    "none", "contents",
+    pytest.param("read_only", marks=pytest.mark.skipif(os.name != "posix", reason="POSIX modes")),
+    pytest.param("mode", marks=pytest.mark.skipif(os.name != "posix", reason="POSIX modes")),
+])
+def test_pending_recovery_removes_only_unchanged_outputs(tmp_path, monkeypatch, change):
+    target = tmp_path / "target_hamiltonian.npy"
+    replace = os.replace
+
+    def interrupt(src, dst, **kwargs):
+        if Path(dst) == tmp_path / "reference_units.npz":
+            assert target.is_file()  # Target published, final manifest still pending.
+            raise OSError("metadata interrupted")
+        return replace(src, dst, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", interrupt)
+        with pytest.raises(OSError, match="metadata interrupted"):
+            export(tmp_path, labelled=True, bands=True)
+
+    before = target.stat()
+    if change == "read_only":
+        target.chmod(0o444)
+    elif change == "mode":
+        # Still writable, but no longer has the permissions we published.
+        target.chmod(stat.S_IMODE(before.st_mode) ^ stat.S_IXUSR)
+    elif change == "contents":
+        values = np.load(target)
+        values[0, 0, 0] = 42.
+        np.save(target, values)
+        os.utime(target, ns=(before.st_atime_ns, before.st_mtime_ns))
+        after = target.stat()
+        assert (after.st_ino, after.st_size, after.st_mtime_ns) == (
+            before.st_ino, before.st_size, before.st_mtime_ns)
+
+    expected = target.read_bytes()
+    mode = stat.S_IMODE(target.stat().st_mode)
+    export(tmp_path)
+    assert not (tmp_path / "target_band_energy.npy").exists()
+    if change == "none":
+        assert not target.exists()
+    else:
+        assert target.is_file()
+        assert target.read_bytes() == expected
+        assert stat.S_IMODE(target.stat().st_mode) == mode
+
+
+def test_legacy_pending_metadata_alone_cannot_authorize_cleanup(tmp_path):
+    target = tmp_path / "target_hamiltonian.npy"
+    np.save(target, [42.])
+    info = target.stat()
+    # The old pending record cannot distinguish edits that preserve size and mtime.
+    pending = {target.name: [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns]}
+    manifest = tmp_path / ".hamgnn-reference-exports.json"
+    manifest.write_text(json.dumps({"arrays": {}, "pending": pending}), encoding="utf-8")
+    export(tmp_path)
+    assert target.is_file()
+    np.testing.assert_array_equal(np.load(target), [42.])
 
 
 def test_retry_after_interrupted_target_cleanup(tmp_path, monkeypatch):

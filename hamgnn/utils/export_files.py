@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Stage test arrays and coordinate reference and legacy writers."""
+import hashlib
 import json
 import os
 import stat
@@ -41,14 +42,46 @@ def _exclusive_writer(directory):
             os.close(fd)
 
 
+def _stat_key(info):
+    return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+
+
 def _identity(path):
     try:
         info = path.lstat()
     except FileNotFoundError:
         return None
     if stat.S_ISREG(info.st_mode):
-        return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+        return _stat_key(info)
     return None
+
+
+def _pending_identity(path):
+    """Bind a staged file to its contents and permissions across its rename."""
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        info = os.fstat(stream.fileno())
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+        if _stat_key(os.fstat(stream.fileno())) != _stat_key(info):
+            raise OSError(f"Export changed while checking {path}")
+    # Publication itself can change ctime. Keep the full stat key for
+    # committed files, and use this stronger check only for pending ones.
+    return {"file": _stat_key(info)[:4], "mode": stat.S_IMODE(info.st_mode),
+            "uid": info.st_uid, "gid": info.st_gid, "sha256": digest.hexdigest()}
+
+
+def _matches_pending(path, identity, pending):
+    # Older pending manifests only recorded four stat fields. They cannot
+    # establish ownership after an in-place edit that restores the mtime.
+    if not isinstance(pending, dict) or pending.get("file") != identity[:4]:
+        return False
+    try:
+        if stat.S_IMODE(path.lstat().st_mode) != pending.get("mode"):
+            return False
+        return _pending_identity(path) == pending and _identity(path) == identity
+    except (FileNotFoundError, PermissionError):
+        return False
 
 
 def _prepare_replacement(source, destination):
@@ -84,10 +117,8 @@ def _owned_arrays(directory, record):
         current = _identity(directory / name)
         if current is None:
             continue
-        # A rename may change ctime. Until publication finishes, also recognize
-        # the staged inode, size and mtime recorded before the first rename.
         if current == record.get("arrays", {}).get(name) or (
-                isinstance(pending, dict) and current[:4] == pending.get(name)):
+                isinstance(pending, dict) and _matches_pending(directory / name, current, pending.get(name))):
             owned[name] = current
     return owned
 
@@ -108,7 +139,7 @@ def _publish(directory, stage, reference):
         _prepare_replacement(path, directory / path.name)
     if reference:
         owned = _owned_arrays(directory, previous)
-        pending = {p.name: _identity(p)[:4] for p in files if p.name in _MANAGED}
+        pending = {p.name: _pending_identity(p) for p in files if p.name in _MANAGED}
         # Keep old ownership until all replacements and deletions succeed.
         # On interruption the next run can identify either version of a file.
         _write_manifest(stage, manifest, arrays=owned, pending=pending)
