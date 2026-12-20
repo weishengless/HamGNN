@@ -3356,8 +3356,9 @@ class HamGNNPlusPlusOut(nn.Module):
 
             # === MAGNETIC INTERACTION CALCULATION ===
             if self.spin_constrained:
-                # Identify magnetic atoms
-                magnetic_atoms = (data.spin_length > self.min_magnetic_moment)
+                # Compare reference moments without rounding the cutoff to the batch dtype.
+                moments = data.spin_length.double() if reference is not None else data.spin_length
+                magnetic_atoms = moments > self.min_magnetic_moment
 
                 # Extract cell shift information
                 data.unique_cell_shift, data.cell_shift_indices, data.cell_index_map = self.extract_unique_cell_vectors(data)
