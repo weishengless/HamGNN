@@ -157,7 +157,7 @@ class KANLinear(torch.nn.Module):
 
         base_output = F.linear(self.base_activation(x), self.base_weight)
         spline_output = F.linear(
-            self.b_splines(x).view(x.size(0), -1),
+            self.b_splines(x).flatten(1),
             self.scaled_spline_weight.view(self.out_features, -1),
         )
         output = base_output + spline_output

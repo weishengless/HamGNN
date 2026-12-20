@@ -1,0 +1,239 @@
+# SPDX-License-Identifier: GPL-3.0-only
+"""Opt-in collinear Hamiltonians on a subset of an external environment graph.
+
+The environment graph supplies all message edges. Output rows select directed
+PAO pairs *including the lattice image*, in the order expected by the caller.
+The head reuses existing parameters. No SCF labels or discrete spin flags are
+read here. This single-structure API returns [onsites then edges, 2, nao**2].
+"""
+from copy import copy
+from dataclasses import dataclass
+from typing import Any
+
+import torch
+from torch import Tensor
+
+from ..utils.periodic import validate_cartesian_shifts
+
+
+def _quintic(x: Tensor) -> Tensor:
+    # Evaluate from the closer endpoint to avoid cancellation near 1.
+    x = x.clamp(0, 1)
+    t = torch.where(x <= 0.5, x, 1 - x)
+    y = t.pow(3) * (10 + t * (6 * t - 15))
+    return torch.where(x <= 0.5, y, 1 - y)
+
+
+def smooth_moment(moment: Tensor, saturation: float) -> Tensor:
+    """Odd C2 response to signed collinear moments, saturated at +/-1.
+
+    Use the same units for the moments and their positive saturation scale.
+    The derivative at zero vanishes. The scale is a model choice.
+    """
+    if not moment.is_floating_point() or not torch.isfinite(moment).all():
+        raise ValueError("signed moments must be finite floating point values")
+    if not 0 < saturation < float("inf"):
+        raise ValueError("saturation must be positive and finite")
+    return moment.sign() * _quintic(moment.abs() / saturation)
+
+
+def _even(x: Tensor, inverse: Tensor) -> Tensor:
+    return (x + x[inverse]) * 0.5
+
+
+@dataclass
+class PairGraphs:
+    """Fixed topology with fresh autograd graphs for each envelope evaluation."""
+
+    _environment: Any
+    _output: Any
+    rows: Tensor
+    radii: Tensor
+    cutoff: float
+    width: float
+    single_graph: bool
+
+    def __setstate__(self, state):
+        # Older caches stored the selected shifts on a public output graph.
+        # Reuse its topology only. Shift selection belongs to each forward.
+        if "output" in state and "_output" not in state:
+            state = state.copy()
+            graph = copy(state.pop("output"))
+            del graph.nbr_shift
+            state["_output"] = graph
+        self.__dict__.update(state)
+
+    def _gate(self, graph, orbital_support):
+        src, dst = graph.edge_index
+        length = torch.linalg.vector_norm(graph.pos[dst] + graph.nbr_shift - graph.pos[src], dim=-1)
+        limit = self.cutoff
+        if orbital_support:
+            radii = self.radii.to(graph.pos)
+            limit = radii[src] + radii[dst]
+        return _even(_quintic((limit - length) / self.width), graph.inv_edge_idx)
+
+    @property
+    def environment(self):
+        # The caller may enable gradients after preparation. Never reuse a
+        # detached gate or the saved tensors of an earlier backward pass.
+        graph = copy(self._environment)
+        graph.hamgnn_message_envelope = self._gate(graph, self.single_graph)
+        return graph
+
+    @property
+    def output(self):
+        # Indexing a differentiable shift creates an autograd node. Give each
+        # forward its own selection, just as we do for the message envelope.
+        graph = copy(self._output)
+        graph.nbr_shift = self._environment.nbr_shift[self.rows]
+        return graph
+
+    @property
+    def envelope(self):
+        return self._gate(self.output, True)
+
+
+def prepare_graphs(data, rows: Tensor, radii: Tensor, cutoff: float, width: float,
+                   *, single_graph: bool = False) -> PairGraphs:
+    """Validate one external graph and prepare the two compact envelopes.
+
+    `radii` contains one orbital radius per atom. All lengths use the units
+    of `data.pos`. Pass the representation's radial cutoff as `cutoff`.
+    In single-graph mode data must already contain just the PAO edges.
+    The caller supplies complete neighbor lists with each directed periodic
+    image exactly once. If supplied, `data.cell` stores lattice vectors as rows.
+    """
+    if not 0 < width <= cutoff < float("inf"):
+        raise ValueError("require 0 < width <= cutoff < infinity")
+    n = len(data.z)
+    if data.node_counts.numel() != 1 or data.node_counts.item() != n:
+        raise ValueError("expected exactly one structure")
+    if data.pos.shape != (n, 3) or not data.pos.is_floating_point():
+        raise ValueError("expected floating point positions of shape [N, 3]")
+    if radii.shape != (n,) or not torch.isfinite(radii).all() or (radii <= 0).any():
+        raise ValueError("expected a finite positive radius per atom")
+    if (data.edge_index.ndim != 2 or data.edge_index.size(0) != 2
+            or data.edge_index.dtype not in (torch.int32, torch.long)):
+        raise ValueError("expected a directed integer [2, E] edge index")
+    if (data.edge_index < 0).any() or (data.edge_index >= n).any():
+        raise ValueError("edge index outside the structure")
+    src, dst = data.edge_index
+    inv = data.inv_edge_idx
+    e = len(src)
+    if data.cell_shift.shape != (e, 3) or data.nbr_shift.shape != (e, 3):
+        raise ValueError("expected an integer image and a Cartesian shift per edge")
+    if not torch.equal(data.cell_shift, data.cell_shift.long()):
+        raise ValueError("periodic cell shifts must be integer lattice coordinates")
+    if rows.ndim != 1 or rows.dtype != torch.long or (rows < 0).any() or (rows >= e).any():
+        raise ValueError("invalid output rows")
+    if inv.shape != (e,) or inv.dtype != torch.long or (inv < 0).any() or (inv >= e).any():
+        raise ValueError("invalid inverse indices")
+    if not (torch.equal(inv[inv], torch.arange(e, device=inv.device))
+            and torch.equal(src[inv], dst)
+            and torch.equal(data.cell_shift[inv].long(), -data.cell_shift.long())
+            and torch.allclose(data.nbr_shift[inv], -data.nbr_shift)):
+        raise ValueError("reverse edges must use opposite periodic images")
+    # Even unselected edges contribute to the convolution before PAO selection.
+    keys = torch.cat((data.edge_index.T.long(), data.cell_shift.long()), dim=1)
+    if len(torch.unique(keys, dim=0)) != e:
+        raise ValueError("duplicate directed periodic edge in the environment")
+    cell = getattr(data, "cell", None)
+    if cell is not None:
+        if (not isinstance(cell, Tensor) or cell.shape not in ((3, 3), (1, 3, 3))
+                or not torch.isfinite(cell).all()):
+            raise ValueError("expected one finite 3 by 3 cell")
+        validate_cartesian_shifts(data.cell_shift, data.nbr_shift, cell)
+    rank = torch.full_like(inv, -1)
+    rank[rows] = torch.arange(len(rows), device=rows.device)
+    reverse = rank[inv[rows]]
+    if not torch.equal(rank[rows], torch.arange(len(rows), device=rows.device)) or (reverse < 0).any():
+        raise ValueError("output rows must be unique and closed under reversal")
+    if single_graph and len(rows) != e:
+        raise ValueError("single_graph requires all edges in the output")
+    radii_for_check = radii.to(data.pos)
+    support = radii_for_check[src] + radii_for_check[dst]
+    if (support > cutoff).any() or (support < width).any():
+        raise ValueError("PAO support must lie within [width, cutoff]")
+    length = torch.linalg.vector_norm(data.pos[dst] + data.nbr_shift - data.pos[src], dim=-1)
+    if not torch.isfinite(length).all() or (length <= 0).any():
+        raise ValueError("expected finite nonzero edge lengths")
+    env, out = copy(data), copy(data)
+    # Scatter operations require int64 even when input indices fit in int32.
+    env.edge_index = data.edge_index.long()
+    out.edge_index = env.edge_index[:, rows]
+    out.cell_shift = data.cell_shift[rows]
+    del out.nbr_shift  # Selected from the environment by PairGraphs.output.
+    out.inv_edge_idx = reverse
+    return PairGraphs(env, out, rows.clone(), radii, cutoff, width, single_graph)
+
+
+def _exchange(graph, spin, j_on, j_off):
+    """Vectorized learned-weight, collinear J sums, preserving the head's cell convention."""
+    src, dst = graph.edge_index
+    local = j_on * spin[:, None]
+    outgoing = torch.zeros_like(local).index_add(0, src, j_off * spin[dst, None])
+    # An incoming contribution belongs to a specific destination AND image.
+    # Only zero-cell terms also reach the onsite block.
+    keys = torch.cat((dst[:, None], graph.cell_shift.long()), dim=1)
+    images, group = torch.unique(keys, dim=0, return_inverse=True)
+    incoming = j_off.new_zeros((len(images), j_off.size(1)))
+    incoming.index_add_(0, group, j_off * spin[src, None])
+    zero = (graph.cell_shift == 0).all(dim=1)
+    center = torch.zeros_like(local).index_add(0, dst[zero], j_off[zero] * spin[src[zero], None])
+    at_source = local + outgoing
+    return at_source + center, at_source[src] + local[dst] * zero[:, None] + incoming[group]
+
+
+def collinear_blocks(head, graphs: PairGraphs, features, spin: Tensor) -> Tensor:
+    """Assemble the PAO blocks given environment features and signed spin coefficients.
+
+    Gate J before summing over neighbors and the entire offsite block after
+    exchange. The last Hermitian projection covers both spin channels.
+    """
+    if (not head.collinear_spin or not head.spin_constrained or head.soc_switch
+            or not head.ham_only or head.calculate_band_energy or head.add_H0
+            or head.zero_point_shift or head.add_quartic or not head.use_learned_weight):
+        raise ValueError("expected a collinear, learned-weight J head without SOC, H0 or band postprocessing")
+    g = graphs.output
+    head.validate_elements_in_basis_def(g)
+    if spin.shape != g.z.shape or not torch.isfinite(spin).all():
+        raise ValueError("expected one signed spin coefficient per atom")
+    node, edge = features["node_attr"], features["edge_attr"][graphs.rows]
+    inv = g.inv_edge_idx
+    dims = head.hamiltonian_irreps_dimensions.tolist()
+
+    def matrix(values):
+        blocks = torch.split(values, dims, dim=-1)
+        return head.reorder_matrix(head.merge_tensor_components(blocks))
+
+    def pair(onsite, offsite):
+        a = head.symmetrize_onsite_hamiltonian(matrix(onsite(node)))
+        b = head.symmetrize_offsite_hamiltonian(matrix(offsite(edge)), inv)
+        return head.apply_orbital_masks_to_hamiltonians(a, b, g)
+
+    base_on, base_off = pair(head.onsite_hamiltonian_network, head.offsite_hamiltonian_network)
+    w_on, w_off = pair(head.onsite_weight_network, head.offsite_weight_network)
+    j_on = head.construct_j_coupling_matrix(head.onsite_J_network(node)).flatten(1)
+    j_off = head.construct_j_coupling_matrix(head.offsite_J_network(edge)).flatten(1)
+    gate = graphs.envelope.to(j_on)
+    on, off = _exchange(g, spin.to(j_on), j_on, j_off * gate[:, None])
+    m_on, m_off = w_on * on, w_off * off
+    sites = torch.stack((base_on + m_on, base_on - m_on), dim=1)
+    bonds = torch.stack((base_off + m_off, base_off - m_off), dim=1) * gate[:, None, None]
+    d = head.nao_max
+
+    def transpose(h):
+        return h.unflatten(-1, (d, d)).transpose(-1, -2).flatten(-2)
+
+    return torch.cat(((sites + transpose(sites)) * 0.5, (bonds + transpose(bonds[inv])) * 0.5))
+
+
+def continuous_collinear(representation, head, graphs: PairGraphs,
+                         moments: Tensor, saturation: float) -> Tensor:
+    """Run an external HamGNNConvE3 and read out only its requested PAO pairs."""
+    if graphs.cutoff != representation.cutoff:
+        raise ValueError("the envelope and representation cutoffs must agree")
+    if representation.build_internal_graph:
+        raise ValueError("use an external message graph")
+    features = representation(graphs.environment)
+    return collinear_blocks(head, graphs, features, smooth_moment(moments, saturation))

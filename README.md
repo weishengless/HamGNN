@@ -594,6 +594,52 @@ This section provides detailed explanations of the parameter modules and paramet
 | `create_graph` | boolean | Create computational graph for backprop (required for force derivatives) | `false` |
 | `calculate_sparsity` | boolean | Calculate sparsity ratio for loss correction | `true` |
 
+#### Smooth collinear blocks on external graphs (Python API)
+
+For a single collinear structure, the message graph can extend beyond the
+orbital support of the Hamiltonian. Start with a HamGNNConvE3 representation
+using `build_internal_graph=False` and a learned-weight, spin-constrained
+collinear head with `ham_only=True`. Disable SOC, H0 addition, band calculation
+and zero-point shifting in the head. Use the existing model parameters.
+
+```python
+from hamgnn.models.continuous_collinear import prepare_graphs, continuous_collinear
+
+# env contains directed edges with their periodic images and reverse indices.
+# pao_rows indexes those edges in the desired output order (both directions).
+graphs = prepare_graphs(env, pao_rows, orbital_radii, representation.cutoff, width=1.0)
+blocks = continuous_collinear(representation, head, graphs, signed_moments, saturation=1.0)
+```
+
+Supply the usual geometric graph fields (`pos`, `z`, `node_counts`, `batch`,
+`edge_index`, `inv_edge_idx`, `cell_shift`, `nbr_shift`). Use one radius and one
+signed moment per atom. Match length units throughout, including the width of
+the final taper. The saturation scale uses the units of the moments. The two
+values in the example are illustrative. Rebuild both neighbor lists and
+envelopes for each geometry. At fixed geometry the same prepared topology
+can serve multiple forward and backward passes. Enable gradients on the
+shared leaf tensors `pos` or `nbr_shift` before the forward pass, even if the
+graphs are already prepared. Both gates and the selected PAO translations
+are evaluated afresh. If a translation is itself computed from a trainable
+cell, recompute that upstream expression and prepare the graphs again for
+each independent backward pass. For a shared graph, supply only PAO pairs,
+select all rows, and set `single_graph=True`.
+
+Include each directed `(source, destination, cell_shift)` only once, even for
+edges excluded from the output. If supplied, `cell` contains lattice vectors
+as rows and `nbr_shift` must equal `cell_shift @ cell`. For isolated atoms
+keep an empty `[2, 0]` edge index, `[0, 3]` shifts and empty integer index
+vectors. The result then contains only onsite blocks.
+
+The quintic envelope weights messages before each neighbor sum, exchange
+terms before accumulation, and the complete offsite output. The signed spin
+response saturates continuously at unit magnitude. The returned tensor has
+shape `[n_atoms + n_output_edges, 2, nao_max**2]`, with onsite rows first and
+an explicit final Hermitian projection. The exchange sums follow the existing
+cell-image convention. Keep a consistent choice of unit-cell representatives.
+External reference matrices and overlap require separate continuity checks.
+This API leaves the standard training entry point unchanged.
+
 ### representation_nets.HamGNN_pre (Representation Network Parameters)
 | Parameter | Type | Description | Default/Recommended Value |
 |-----|-----|------|-------------|
