@@ -670,7 +670,9 @@ training subset before the first forward.
   or an external array) and the overlap before solving. The model solver
   uses the reconstructed Hamiltonian's precision. A single training graph
   may supply `node_counts` as an integer, scalar integer tensor or length-one
-  integer vector. Batched counts must agree with the actual atomic rows.
+  integer vector. Batched counts and spin rows must agree with each
+  crystal's atomic rows. Supply one `spin_length` value and one three-component
+  `spin_vec` per atom, and one 3 × 3 cell per periodic crystal.
 - To skip fitting, replace the mapping with, for example,
   `{mode: fixed, coefficient: 0.25, unit: eV}`. The example is illustrative.
   The coefficient uses `unit` (default `eV`). The network learns corrections
@@ -702,8 +704,10 @@ training subset before the first forward.
   should use `hamgnn.data.graph_data.collate_reference_graphs` directly or
   as the `collate_fn` of `torch.utils.data.DataLoader`. PyG can discard
   optional fields missing from the first graph during ordinary collation.
-  The reference collator promotes floating-point blocks to a common dtype
-  per field before any worker allocates the batch.
+  Before a worker allocates the batch, the collator normalizes count and
+  derivative layouts and promotes each matrix and spin field to a common
+  dtype. The reference uses the head's precision (at least FP32) for H0
+  and Sg before multiplying by c. Fitting still uses FP64.
 - Reference validation and test loaders use one crystal per batch. The
   default Hamiltonian MAE averages over active matrix entries in both spins,
   including onsite blocks and directed pairs. Both stages average equally over
@@ -717,8 +721,11 @@ training subset before the first forward.
 - Prediction and target arrays retain each graph's units. Load
   `reference_units.npz` for the per-crystal `reference_unit`, checkpoint
   `residual_unit` and cumulative `hamiltonian_offsets`. Use consecutive
-  offsets to slice each crystal's rows before converting units. In a reused
-  directory, cleanup removes only obsolete arrays recorded in the previous
+  offsets to slice each crystal's rows before converting units. Custom
+  matrix-only test loaders can batch multiple crystals of the same unit.
+  Each offset interval includes one crystal's sites and directed edges.
+  Band export still requires a single crystal per batch.
+- In a reused directory, cleanup removes only obsolete arrays recorded in the previous
   `.hamgnn-reference-exports.json` whose file identity and timestamps still
   match. Untracked files from older runs may remain. Reference filenames
   use lowercase field names. New files respect the creation umask. When
@@ -729,7 +736,10 @@ training subset before the first forward.
   Use separate directories for concurrent jobs. POSIX filesystems need
   directory `flock` support. Files are replaced individually, so wait for
   the job to succeed before reading the set. After interrupted publication,
-  rerun the export to finish cleanup using the recorded file identities.
+  rerun the export to finish cleanup. For files pending publication, the
+  exporter verifies permissions, owner and SHA-256 content digest as well
+  as file identity. It leaves files from older pending records in place
+  when those checks are unavailable.
 - With `calculate_band_energy: true`, labelled and unlabelled tests save the
   same prediction files even when the loss list omits band energy. A
   configured gap loss also exports `prediction_band_gap.npy` with or

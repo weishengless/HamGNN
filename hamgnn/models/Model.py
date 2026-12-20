@@ -512,6 +512,17 @@ class Model(pl.LightningModule):
                     raise ValueError("reference band export requires one structure per test batch")
                 output["k_vecs"] = batch.k_vecs[0].detach().cpu().numpy()
                 output["band_rows"] = len(bands)
+            elif "hamiltonian" in output["pred"] and getattr(batch, "num_graphs", 1) > 1:
+                # The collinear head already interleaves sites and directed
+                # pairs by crystal. Preserve those boundaries for custom loaders.
+                rows = torch.bincount(batch.batch, minlength=batch.num_graphs)
+                if getattr(batch, "edge_index", None) is not None:
+                    rows += torch.bincount(batch.batch[batch.edge_index[0]], minlength=batch.num_graphs)
+                counts = rows.tolist()
+                for arrays in (output["pred"], output["target"]):
+                    if arrays and "hamiltonian" in arrays and len(arrays["hamiltonian"]) != sum(counts):
+                        raise ValueError("Hamiltonian rows must match sites and directed pairs per batch")
+                output["hamiltonian_rows"] = counts
         self.test_step_outputs.append(output)
 
     def on_test_epoch_start(self) -> None:
@@ -816,11 +827,14 @@ class Model(pl.LightningModule):
 
             first = test_outputs[0]
             if "reference_unit" in first:
-                # One crystal per step in split order without sampler padding.
-                metadata = dict(reference_unit=[step["reference_unit"] for step in test_outputs],
-                                residual_unit=reference.residual_unit)
+                # All crystals in a step share a unit. Different steps may not.
+                rows, units = [], []
+                for step in test_outputs:
+                    counts = step.get("hamiltonian_rows", [len(step["pred"].get("hamiltonian", ()))])
+                    rows.extend(counts)
+                    units.extend([step["reference_unit"]] * len(counts))
+                metadata = dict(reference_unit=units, residual_unit=reference.residual_unit)
                 if "hamiltonian" in first["pred"]:
-                    rows = [len(step["pred"]["hamiltonian"]) for step in test_outputs]
                     metadata["hamiltonian_offsets"] = np.cumsum([0] + rows, dtype=np.int64)
                 with (stage / "reference_units.npz").open("xb") as stream:
                     np.savez(stream, **metadata)
