@@ -728,9 +728,13 @@ training subset before the first forward.
   entries within each batch and then weights batches equally. Use one
   crystal per batch for equally weighted per-crystal metrics. Band export
   still requires a single crystal per batch.
-- In a reused directory, cleanup removes only obsolete arrays recorded in the previous
-  `.hamgnn-reference-exports.json` whose file identity and timestamps still
-  match. Untracked files from older runs may remain. Reference filenames
+- In a reused directory, cleanup removes only obsolete arrays whose identity,
+  timestamps, permissions, ownership and SHA-256 still match the previous
+  `.hamgnn-reference-exports.json`. The reference exporter hashes NumPy files
+  while saving them. Only obsolete candidates are read back for verification.
+  Unreadable files and older records without a digest are left in place.
+  Use separate directories when unrelated processes may edit files concurrently.
+  Reference filenames
   use lowercase field names. New files respect the creation umask. When
   replacing regular outputs on POSIX, the exporter retains their permission
   bits and rejects read-only files. It never writes through output symlinks.
