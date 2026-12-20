@@ -310,6 +310,8 @@ def test_native_head_parity_inside_plateau_and_spin_reversal():
 
     result = continuous_collinear(Frozen(), head, both, spins, saturation=1.)
     torch.testing.assert_close(result, expected.flatten(2))
+    explicit = continuous_collinear(Frozen(), head, both, spins, saturation=1., exchange_mode="cell")
+    torch.testing.assert_close(explicit, result, rtol=0, atol=0)
     reversed_spin = continuous_collinear(Frozen(), head, both, -spins, saturation=1.)
     torch.testing.assert_close(result, reversed_spin.flip(1))
     empty = prepare_graphs(data, torch.empty(0, dtype=torch.long), torch.full((3,), .25), 4., .5)
@@ -403,6 +405,98 @@ def test_reject_integer_positions_and_wrapped_inverse_images():
     d.cell_shift = d.cell_shift.byte()
     with pytest.raises(ValueError, match="reverse edges"):
         graphs(d, [0, 1])
+
+
+def test_periodic_matches_cell_when_all_output_pairs_have_zero_shift():
+    pair = graphs(sample(2.5), [0, 1, 2, 3])
+    features = {"node_attr": torch.ones(3, 1), "edge_attr": torch.arange(6.).reshape(6, 1)}
+    spin = torch.tensor([.75, -.5, .25])
+    head = scalar_head()
+    default = collinear_blocks(head, pair, features, spin)
+    periodic = collinear_blocks(head, pair, features, spin, exchange_mode="periodic")
+    torch.testing.assert_close(periodic, default)
+
+
+def test_periodic_blocks_count_each_directed_image_and_differentiate():
+    # 0 and 1 interact twice (two images). 0 and 2 interact once.
+    pair = graphs(sample(2.), list(range(6)))
+    head = scalar_head()
+    head.offsite_J_network = torch.nn.Linear(1, 1, bias=False).double()
+    with torch.no_grad():
+        head.offsite_J_network.weight.fill_(1.)
+    moment = torch.tensor([1., -.5, .25], dtype=torch.double, requires_grad=True)
+    edge = torch.arange(1., 7., dtype=torch.double).view(-1, 1).requires_grad_()
+    features = {"node_attr": edge.new_ones(3, 1), "edge_attr": edge}
+    h = collinear_blocks(head, pair, features, moment, exchange_mode="periodic")
+
+    # For atom 0 the four 0–1 couplings total 14, the two 0–2 ones total 7.
+    # The diagonal exchange is 1 - 14/2 + 7/4. Pair values are Hermitian.
+    signed = edge.new_tensor([-4.25, 13.5, 7.25, 4.875, 4.875, 2.125, 2.125, 4.875, 4.875])
+    torch.testing.assert_close(h[:, 0, 0], 1 + signed)
+    torch.testing.assert_close(h[:, 1, 0], 1 - signed)
+
+    # Use inequivalent diagonal and off-diagonal terms in the scalar loss.
+    loss = h[0, 0, 0] + 2 * h[3, 0, 0] - h[5, 0, 0]
+    dm, de, dw = torch.autograd.grad(loss, (moment, edge, head.offsite_J_network.weight))
+    torch.testing.assert_close(dm, edge.new_tensor([12.5, 23., 9.5]))
+    torch.testing.assert_close(de[:, 0], edge.new_tensor([.25, .25, -.125, -.125, .25, .25]))
+    torch.testing.assert_close(dw, edge.new_tensor([[2.625]]))
+
+
+def test_continuous_periodic_exchange_preserves_wrapped_cell_outputs_and_gradients():
+    from easydict import EasyDict
+    from hamgnn.config.config_parsing import config_default_representation_nets
+    from hamgnn.models.hamgnn_conv import HamGNNConvE3
+    from hamgnn.models.hamgnn_output import HamGNNPlusPlusOut
+
+    torch.manual_seed(729)
+    config = EasyDict(deepcopy(config_default_representation_nets))
+    config.HamGNN_pre.update(dict(cutoff=4., num_types=10, num_layers=2, num_radial=5,
+                                  radial_MLP=[8], legacy_edge_update=False,
+                                  irreps_node_features="14x0e+16x1o+5x1e+4x2o+11x2e+4x3o+1x3e+1x4e",
+                                  irreps_edge_sh="0e+1o+2e+3o+4e"))
+    model = HamGNNConvE3(config).eval()
+    channels = model.irreps_node_features
+    head = HamGNNPlusPlusOut(channels, channels, nao_max=14, ham_only=True, soc_switch=False,
+                             spin_constrained=True, collinear_spin=True, calculate_sparsity=False).eval()
+    a = sample(2.5)
+    a.cell = 3. * torch.eye(3)
+    b = a.clone()
+    shifts = torch.zeros_like(a.pos, dtype=torch.long)
+    shifts[1, 0] = 1
+    src, dst = a.edge_index
+    b.pos += 3. * shifts
+    b.cell_shift += shifts[src] - shifts[dst]
+    b.nbr_shift += 3. * (shifts[src] - shifts[dst])
+    torch.testing.assert_close(a.pos[dst] + a.nbr_shift - a.pos[src],
+                               b.pos[dst] + b.nbr_shift - b.pos[src])
+    spin = torch.tensor([.3, -.7, .5], requires_grad=True)
+    params = tuple(p for net in (model, head) for p in net.parameters() if p.requires_grad)
+
+    def run(crystal):
+        crystal.pos.requires_grad_()
+        pair = graphs(crystal, [4, 5, 2, 3, 0, 1])
+        h = continuous_collinear(model, head, pair, spin, 1., exchange_mode="periodic")
+        loss = (h[:, 0].square() + .5 * h[:, 1].square()).sum()
+        return h, torch.autograd.grad(loss, (spin, crystal.pos, *params), allow_unused=True)
+
+    h, grad = run(a)
+    rewrapped, other = run(b)
+    assert h.shape == (9, 2, 196)
+    torch.testing.assert_close(h, rewrapped)
+    assert all(x is not None and x.abs().max() > 0 for x in grad[:2])
+    assert any(x is not None and x.abs().max() > 0 for x in grad[2:])
+    for x, y in zip(grad, other):
+        assert (x is None) == (y is None)
+        if x is not None:
+            torch.testing.assert_close(x, y)
+
+
+def test_unknown_exchange_mode_cannot_silently_select_checkpoint_convention():
+    pair = graphs(sample(2.), list(range(6)))
+    features = {"node_attr": torch.ones(3, 1), "edge_attr": torch.ones(6, 1)}
+    with pytest.raises(ValueError, match="exchange_mode"):
+        collinear_blocks(scalar_head(), pair, features, torch.ones(3), exchange_mode="perodic")
 
 
 @pytest.mark.parametrize("early", [True, False])

@@ -829,14 +829,63 @@ The quintic envelope weights messages before each neighbor sum, exchange
 terms before accumulation, and the complete offsite output. The signed spin
 response saturates continuously at unit magnitude. The returned tensor has
 shape `[n_atoms + n_output_edges, 2, nao_max**2]`, with onsite rows first and
-an explicit final Hermitian projection. The exchange sums follow the existing
-cell-image convention. Keep a consistent choice of unit-cell representatives.
+an explicit final Hermitian projection.
+
 With `overlap_reference` enabled, supply geometry blocks in the environment
 edge order. `prepare_graphs` selects the requested image rows. The saved taper
 must match the PAO envelope on those rows. The envelope is applied once to
 the residual and once to the separate reference before addition. External
 reference matrices and overlap require separate continuity checks.
 This API leaves the standard training entry point unchanged.
+
+##### Choosing the exchange convention
+
+Use the same `exchange_mode` for training and inference. Record it alongside
+the checkpoint. The two conventions use identical parameter shapes, so loading
+weights cannot tell you which convention they were trained with.
+
+- `"cell"` (default) preserves the original grouping of incoming edges by
+  destination atom and lattice image. Only zero-image incoming terms enter
+  the onsite sum. Keep the same choice of unit-cell representatives.
+- `"periodic"` sums all incoming and outgoing directed PAO edges at each
+  atom. Each image retains its own coupling and taper. Use a magnetic unit
+  cell in which translations preserve each atom's signed moment.
+
+Both Python entry points accept the keyword. Given the graphs above, run
+the representation and readout together, or compute features separately
+and reuse them across spin configurations.
+
+```python
+from hamgnn.models.continuous_collinear import (
+    collinear_blocks, continuous_collinear, smooth_moment,
+)
+
+blocks = continuous_collinear(
+    representation, head, graphs, signed_moments, saturation=1.0,
+    exchange_mode="periodic",
+)
+
+# Equivalent readout with reusable environment features
+features = representation(graphs.environment)
+spin = smooth_moment(signed_moments, saturation=1.0)
+blocks_from_features = collinear_blocks(
+    head, graphs, features, spin, exchange_mode="periodic",
+)
+```
+
+For a row-vector lattice `A`, moving representatives by `r_i → r_i + n_i @ A`
+requires `R_ij → R_ij + n_i - n_j` and `nbr_shift = R_ij @ A` with the updated
+image labels. In periodic mode the corresponding real-space blocks then
+agree after matching the directed edges. The two modes also agree when
+all selected pairs have zero shift.
+
+Check the orbital mask and spin inputs separately. For example, on a
+26-slot OpenMX head, Cr `s2p2d2f1` needs 25 slots (0, 1 and 3 through 25).
+The default Cr table selects 14. Match the packer and the head's
+[`basis_overrides`](#independent-collinear-openmx-reference) to the trained basis.
+Equal initial spin populations in a geometry-only input give zero moments.
+For a model trained with Néel order, pass its signed moments in atom order
+(for example, +3 and −3 on the two magnetic sublattices).
 
 ### representation_nets.HamGNN_pre (Representation Network Parameters)
 | Parameter | Type | Description | Default/Recommended Value |
