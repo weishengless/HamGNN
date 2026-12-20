@@ -3,7 +3,7 @@
 from collections.abc import Mapping
 from copy import deepcopy
 import math
-from numbers import Real
+from numbers import Integral, Real
 
 import torch
 from torch import Tensor, distributed as dist, nn
@@ -157,9 +157,9 @@ def _check_block_partitions(data):
     """Reject compensating row-count errors across collated PyG structures."""
     # The solver splits all onsite blocks by node_counts. Standalone fitting
     # also accepts a graph without this optional split metadata.
+    ptr = getattr(data, "ptr", None)
     counts = getattr(data, "node_counts", None)
     if counts is not None:
-        ptr = getattr(data, "ptr", None)
         batch = getattr(data, "batch", None)
         if ptr is not None:
             actual = ptr.diff()
@@ -167,18 +167,30 @@ def _check_block_partitions(data):
             actual = torch.bincount(batch)
         else:
             actual = data.z.new_tensor([len(data.z)])
-        if (not isinstance(counts, Tensor) or counts.dtype not in (torch.int32, torch.long)
+        # During fitting PyG has not yet collated scalar counts into a vector.
+        if ptr is None and len(actual) == 1:
+            if isinstance(counts, Integral) and not isinstance(counts, bool):
+                counts = actual.new_tensor([counts])
+            elif isinstance(counts, Tensor) and counts.ndim == 0:
+                counts = counts.unsqueeze(0)
+        if (not isinstance(counts, Tensor)
+                or counts.dtype not in (torch.uint8, torch.int8, torch.int16, torch.int32, torch.long)
                 or not torch.equal(counts, actual)):
             raise ValueError("node_counts must match the number of atoms in every structure")
 
     # PyG records the cumulative per-field offsets during collation. Totals
     # alone cannot distinguish two dimers from a one-row and a three-row label.
     slices = getattr(data, "_slice_dict", None)
-    if not slices or getattr(data, "num_graphs", 1) == 1:
+    if not slices:
         return
+    # Explicit num_nodes can disagree with the actual per-graph atom rows.
+    # PyG may leave its slicing metadata on CPU when moving a batch to GPU.
+    if ptr is not None and not torch.equal(ptr, slices["z"].to(ptr.device)):
+        raise ValueError("node_counts and ptr must match z rows in every structure")
     for axis, fields in (
-        ("z", ("reference_orbitals", "Hon0", "Sgon", "Hon", "Son", "dSon")),
-        ("edge_index", ("Hoff0", "Sgoff", "Hoff", "Soff", "dSoff")),
+        ("z", ("pos", "reference_orbitals", "Hon0", "Sgon", "Hon", "Son", "dSon")),
+        ("edge_index", ("cell_shift", "nbr_shift", "inv_edge_idx",
+                        "Hoff0", "Sgoff", "Hoff", "Soff", "dSoff")),
     ):
         for field in fields:
             if field in slices and not torch.equal(slices[field], slices[axis]):
@@ -189,9 +201,10 @@ def overlap_derivative(data, name, valid):
     """Validate optional Cartesian overlap derivatives before the reciprocal split."""
     x = _tensor(data, name)
     rows, d, _ = valid.shape
-    if (not x.is_floating_point() or x.ndim < 2 or x.size(0) != rows
-            or math.prod(x.shape[1:]) != d * d * 3):
-        raise ValueError(f"invalid {name}, expected {rows} rows of Cartesian derivative blocks")
+    # Flattened storage uses Cartesian components as the fastest varying axis.
+    layouts = ((rows, d * d, 3), (rows, d, d, 3), (rows, d * d * 3))
+    if not x.is_floating_point() or x.shape not in layouts:
+        raise ValueError(f"invalid {name}, expected Cartesian-last derivatives with shape in {layouts}")
     x = x.reshape(rows, d * d, 3).masked_fill(~valid.flatten(1)[:, :, None], 0.)
     if not torch.isfinite(x).all():
         raise ValueError(f"{name} must be finite on valid orbitals")
@@ -408,9 +421,7 @@ class OverlapReference(nn.Module):
         return self.coefficient
 
 
-@torch.no_grad()
-def independent_overlap(data, nao_max):
-    """Validate a single graph's overlap before the standalone band solve."""
+def _independent_overlap_and_masks(data, nao_max):
     valid = _tensor(data, "reference_orbitals")
     n = len(data.z)
     if valid.dtype != torch.bool or valid.shape != (n, nao_max) or not valid.any(1).all():
@@ -421,4 +432,19 @@ def independent_overlap(data, nao_max):
     src, dst, reverse = _pairs(data, n, allow_half=False)
     on_mask = valid[:, :, None] & valid[:, None, :]
     off_mask = valid[src, :, None] & valid[dst, None, :]
-    return physical_blocks(data, "S" if "Son" in data else "Sg", on_mask, off_mask, reverse)
+    masks = on_mask, off_mask, reverse
+    return physical_blocks(data, "S" if "Son" in data else "Sg", *masks), masks
+
+
+@torch.no_grad()
+def independent_overlap(data, nao_max):
+    """Validate a single graph's overlap before the standalone band solve."""
+    overlap, _ = _independent_overlap_and_masks(data, nao_max)
+    return overlap
+
+
+@torch.no_grad()
+def independent_band_blocks(data, nao_max):
+    """Check the selected H and S against the same active slots and image pairs."""
+    overlap, masks = _independent_overlap_and_masks(data, nao_max)
+    return physical_blocks(data, "H", *masks), overlap

@@ -6,6 +6,8 @@
 Loads YAML config, builds k-paths with pymatgen, and diagonalizes effective Hamiltonians.
 """
 
+from copy import copy
+
 import numpy as np
 from scipy.linalg import eigh
 import matplotlib.pyplot as plt
@@ -302,15 +304,18 @@ def main():
             H = np.load(hamiltonian_path)
             if independent and H.shape != (sum(n + e for n, e in counts), 2, nao_max**2):
                 raise ValueError("expected physical collinear blocks [sites + edges, 2, nao_max**2]")
+            if independent and not H.dtype.isnative:
+                H = H.astype(H.dtype.newbyteorder("="))  # torch.from_numpy needs native byte order.
             Hon_all, Hoff_all = [], []
             start = 0
             for n, e in counts:
                 Hon_all.append(H[start:start + n])
                 Hoff_all.append(H[start + n:start + n + e])
                 start += n + e
-        else:
-            if independent and any("Hon" not in g for g in graph_dataset):
+        elif independent:
+            if any("Hon" not in g for g in graph_dataset):
                 raise ValueError("geometry-only graphs require hamiltonian_path")
+        else:
             Hon_all = [g.Hon.numpy() for g in graph_dataset]
             Hoff_all = [g.Hoff.numpy() for g in graph_dataset]
 
@@ -318,18 +323,24 @@ def main():
         for idx, data in enumerate(graph_dataset):
             # build crystal structure
             if independent:
-                from hamgnn.models.overlap_reference import HARTREE_TO_EV, independent_overlap
+                from hamgnn.models.overlap_reference import HARTREE_TO_EV, independent_band_blocks
 
                 if data.reference_unit not in ("eV", "Hartree"):
                     raise ValueError("unknown energy unit on independent graph")
                 scale = HARTREE_TO_EV if data.reference_unit == "Hartree" else 1.
-                Son, Soff = independent_overlap(data, nao_max)
+                if hamiltonian_path is not None:
+                    data = copy(data)
+                    data.Hon = torch.from_numpy(Hon_all[idx])
+                    data.Hoff = torch.from_numpy(Hoff_all[idx])
+                (on, off), (Son, Soff) = independent_band_blocks(data, nao_max)
+                Hon, Hoff = on.numpy(), off.numpy()
             else:
                 Son, Soff = data.Son, data.Soff
+                Hon, Hoff = Hon_all[idx], Hoff_all[idx]
             Son = Son.numpy().reshape(-1, nao_max, nao_max)
             Soff = Soff.numpy().reshape(-1, nao_max, nao_max)
-            Hon = Hon_all[idx].reshape(-1, 2, nao_max, nao_max)
-            Hoff = Hoff_all[idx].reshape(-1, 2, nao_max, nao_max)
+            Hon = Hon.reshape(-1, 2, nao_max, nao_max)
+            Hoff = Hoff.reshape(-1, 2, nao_max, nao_max)
             latt = data.cell.numpy().reshape(3,3)
             pos = data.pos.numpy()*au2ang
             nbr_shift = data.nbr_shift.numpy()
