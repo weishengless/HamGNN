@@ -20,7 +20,7 @@ from torch.nn import functional as F
 import lightning.pytorch as pl
 from typing import List, Dict, Union, Callable, Optional, Any
 
-from ..utils.export_files import staged_test_export
+from ..utils.export_files import array_file, staged_test_export
 from ..utils.losses import RMSELoss, validate_reference_objectives
 from ..utils.visualization import scatter_plot
 
@@ -820,9 +820,10 @@ class Model(pl.LightningModule):
             Directory to save the arrays
         """
         reference = getattr(self.output_module, "overlap_reference", None)
-        with staged_test_export(Path(log_dir), reference=reference is not None) as stage:
+        digests = {} if reference is not None else None
+        with staged_test_export(Path(log_dir), reference=reference is not None, digests=digests) as stage:
             def save(filename, values):
-                with (stage / filename).open("xb") as stream:
+                with array_file(stage / filename, digests) as stream:
                     np.save(stream, values)
 
             first = test_outputs[0]
