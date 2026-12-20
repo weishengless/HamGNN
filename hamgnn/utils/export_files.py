@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Stage test arrays and coordinate reference and legacy writers."""
-import hashlib
 import json
 import os
 import stat
@@ -56,32 +55,10 @@ def _identity(path):
     return None
 
 
-def _pending_identity(path):
-    """Bind a staged file to its contents and permissions across its rename."""
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        info = os.fstat(stream.fileno())
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(chunk)
-        if _stat_key(os.fstat(stream.fileno())) != _stat_key(info):
-            raise OSError(f"Export changed while checking {path}")
-    # Publication itself can change ctime. Keep the full stat key for
-    # committed files, and use this stronger check only for pending ones.
-    return {"file": _stat_key(info)[:4], "mode": stat.S_IMODE(info.st_mode),
-            "uid": info.st_uid, "gid": info.st_gid, "sha256": digest.hexdigest()}
-
-
-def _matches_pending(path, identity, pending):
-    # Older pending manifests only recorded four stat fields. They cannot
-    # establish ownership after an in-place edit that restores the mtime.
-    if not isinstance(pending, dict) or pending.get("file") != identity[:4]:
-        return False
-    try:
-        if stat.S_IMODE(path.lstat().st_mode) != pending.get("mode"):
-            return False
-        return _pending_identity(path) == pending and _identity(path) == identity
-    except (FileNotFoundError, PermissionError):
-        return False
+def _rename_key(info):
+    # A rename can change ctime. Check the staged file before recording its final ctime.
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns,
+            info.st_mode, info.st_uid, info.st_gid)
 
 
 def _prepare_replacement(source, destination):
@@ -110,22 +87,9 @@ def _read_manifest(path):
     return {}
 
 
-def _owned_arrays(directory, record):
-    owned = {}
-    pending = record.get("pending", {})
-    for name in _MANAGED:
-        current = _identity(directory / name)
-        if current is None:
-            continue
-        if current == record.get("arrays", {}).get(name) or (
-                isinstance(pending, dict) and _matches_pending(directory / name, current, pending.get(name))):
-            owned[name] = current
-    return owned
-
-
-def _write_manifest(stage, manifest, **record):
+def _write_manifest(stage, manifest, arrays):
     temp = stage / manifest.name
-    temp.write_text(json.dumps(record), encoding="utf-8")
+    temp.write_text(json.dumps({"arrays": arrays}), encoding="utf-8")
     _prepare_replacement(temp, manifest)
     os.replace(temp, manifest)
 
@@ -137,28 +101,43 @@ def _publish(directory, stage, reference):
     files = sorted(stage.iterdir(), key=lambda p: p.name == "reference_units.npz")
     for path in files:
         _prepare_replacement(path, directory / path.name)
-    if reference:
-        owned = _owned_arrays(directory, previous)
-        pending = {p.name: _pending_identity(p) for p in files if p.name in _MANAGED}
-        # Keep old ownership until all replacements and deletions succeed.
-        # On interruption the next run can identify either version of a file.
-        _write_manifest(stage, manifest, arrays=owned, pending=pending)
-
-    for path in files:
-        os.replace(path, directory / path.name)
     if not reference:
+        for path in files:
+            os.replace(path, directory / path.name)
         if previous:
             manifest.unlink(missing_ok=True)
         return
 
-    for name in owned.keys() - pending.keys():
+    # Only completed records can authorize cleanup. Check that we can publish
+    # the manifest before replacing any array, and retain old entries until cleanup.
+    recorded = previous.get("arrays", {})
+    owned = {name: recorded[name] for name in _MANAGED & recorded.keys()
+             if recorded[name] is not None and _identity(directory / name) == recorded[name]}
+    obsolete = owned.keys() - {p.name for p in files}
+    _write_manifest(stage, manifest, owned)
+
+    for path in files:
+        destination = directory / path.name
+        if path.name not in _MANAGED:
+            os.replace(path, destination)
+            continue
+
+        staged = path.lstat()
+        os.replace(path, destination)
+        # Record each replacement before moving on. A hard stop in this gap
+        # leaves one unconfirmed file, which a retry will conservatively keep.
+        published = destination.lstat()
+        if _rename_key(published) == _rename_key(staged):
+            owned[path.name] = _stat_key(published)
+            _write_manifest(stage, manifest, owned)
+
+    for name in obsolete:
         path = directory / name
-        if _identity(path) == owned[name]:
+        expected = owned.pop(name)
+        if _identity(path) == expected:
             path.unlink(missing_ok=True)
-    # A non-cooperating writer could have replaced a path during publication.
-    # Only adopt entries that actually came from this run's staging directory.
-    current = _owned_arrays(directory, {"pending": pending})
-    _write_manifest(stage, manifest, arrays=current)
+    if obsolete:
+        _write_manifest(stage, manifest, owned)
 
 
 @contextmanager

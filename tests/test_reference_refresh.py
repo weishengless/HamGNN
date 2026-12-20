@@ -196,18 +196,38 @@ def test_geometry_retry_after_late_band_export_failure(tmp_path, monkeypatch, fa
         assert metadata["reference_unit"].tolist() == ["Hartree"]
 
 
+def test_retry_preserves_only_the_unrecorded_replacement(tmp_path, monkeypatch):
+    export(tmp_path, labelled=True, bands=True)
+    target = tmp_path / "target_hamiltonian.npy"
+    replace = os.replace
+
+    def interrupt(src, dst, **kwargs):
+        replace(src, dst, **kwargs)
+        if Path(dst) == target:
+            # The rename succeeded, but the manifest still identifies the old target.
+            raise OSError("interrupted after rename")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", interrupt)
+        with pytest.raises(OSError, match="interrupted after rename"):
+            export(tmp_path, labelled=True)
+
+    export(tmp_path)
+    assert set(tmp_path.glob("*.npy")) == {tmp_path / "prediction_hamiltonian.npy", target}
+
+
 @pytest.mark.parametrize("change", [
     "none", "contents",
     pytest.param("read_only", marks=pytest.mark.skipif(os.name != "posix", reason="POSIX modes")),
     pytest.param("mode", marks=pytest.mark.skipif(os.name != "posix", reason="POSIX modes")),
 ])
-def test_pending_recovery_removes_only_unchanged_outputs(tmp_path, monkeypatch, change):
+def test_retry_removes_only_unchanged_recorded_outputs(tmp_path, monkeypatch, change):
     target = tmp_path / "target_hamiltonian.npy"
     replace = os.replace
 
     def interrupt(src, dst, **kwargs):
         if Path(dst) == tmp_path / "reference_units.npz":
-            assert target.is_file()  # Target published, final manifest still pending.
+            assert target.is_file()  # All arrays published before the unit metadata.
             raise OSError("metadata interrupted")
         return replace(src, dst, **kwargs)
 
@@ -320,6 +340,30 @@ def test_refresh_preserves_permissions_and_respects_umask(tmp_path):
             assert stat.S_IMODE(path.stat().st_mode) == 0o640
     finally:
         os.umask(old)
+
+
+def test_successful_publish_does_not_reread_arrays(tmp_path, monkeypatch):
+    original = Path.open
+
+    def check_open(path, mode="r", *args, **kwargs):
+        if path.suffix == ".npy":
+            assert "r" not in mode
+        return original(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", check_open)
+    export(tmp_path, labelled=True, bands=True)
+    export(tmp_path)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file modes")
+def test_write_only_array_is_replaced_with_same_permissions(tmp_path):
+    path = tmp_path / "prediction_hamiltonian.npy"
+    np.save(path, [42.])
+    path.chmod(0o200)
+    export(tmp_path)
+    assert stat.S_IMODE(path.stat().st_mode) == 0o200
+    path.chmod(0o600)
+    assert np.load(path).shape == (3, 2, 169)
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX file modes")

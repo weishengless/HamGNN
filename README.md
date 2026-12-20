@@ -735,11 +735,11 @@ training subset before the first forward.
   and publishing results. A simultaneous writer fails with a clear error.
   Use separate directories for concurrent jobs. POSIX filesystems need
   directory `flock` support. Files are replaced individually, so wait for
-  the job to succeed before reading the set. After interrupted publication,
-  rerun the export to finish cleanup. For files pending publication, the
-  exporter verifies permissions, owner and SHA-256 content digest as well
-  as file identity. It leaves files from older pending records in place
-  when those checks are unavailable.
+  the job to succeed before reading the set. The reference exporter records
+  each array in the manifest immediately after replacing it. After an
+  interruption, rerun the export to clean up recorded, unchanged arrays
+  that are no longer needed. A stop between replacement and recording can
+  leave one untracked array. Check the manifest before using leftover files.
 - With `calculate_band_energy: true`, labelled and unlabelled tests save the
   same prediction files even when the loss list omits band energy. A
   configured gap loss also exports `prediction_band_gap.npy` with or
