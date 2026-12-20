@@ -4,6 +4,8 @@ import pytest
 import torch
 from torch_geometric.data import Batch
 
+from hamgnn.data.graph_data import collate_reference_graphs
+from hamgnn.models.overlap_reference import HARTREE_TO_EV, OverlapReference
 from test_reference_spectra import features, head, site
 
 
@@ -63,3 +65,42 @@ def test_spectrum_uses_head_precision_without_rewriting_inputs(band_head, labell
     for name in original.keys():
         if torch.is_tensor(original[name]):
             torch.testing.assert_close(batch[name], original[name])
+
+
+@pytest.mark.parametrize("storage", [torch.float16, torch.bfloat16])
+@torch.no_grad()
+def test_reference_shift_independent_of_batch_precision(band_head, storage, monkeypatch):
+    # For Sg = S = I, every band shifts by exactly c at every k point.
+    c = 1.0002
+    monkeypatch.setattr(band_head.overlap_reference, "coefficient", c)
+    dtype = next(band_head.parameters()).dtype
+    a, b = site(2, 2), site(2, 2)
+    a.Sgon, a.Sgoff = a.Sgon.to(storage), a.Sgoff.to(storage)
+    for graph in (a, b):
+        graph.spin_vec = graph.spin_vec.to(dtype)
+
+    for rows in ([a], [a, b], [b, a]):
+        batch = collate_reference_graphs(rows)
+        x = {key: value.to(dtype) for key, value in features(batch).items()}
+        energies = band_head(batch, x)["band_energy"]
+        expected = torch.tensor([c, 1. + c], dtype=dtype).repeat(2 * len(rows))
+        torch.testing.assert_close(energies, expected[:, None].expand_as(energies),
+                                   atol=4 * torch.finfo(dtype).eps, rtol=0.)
+    assert a.Sgon.dtype == a.Sgoff.dtype == storage
+
+
+def test_standalone_reference_promotes_before_block_arithmetic():
+    graph = site(2, 2)
+    graph.Sgoff[:, 0] = .5
+    for name in ("Hon0", "Hoff0", "Sgon", "Sgoff"):
+        graph[name] = graph[name].half().requires_grad_()
+    c = 1.0002
+    reference = OverlapReference("fixed", c * HARTREE_TO_EV, unit="eV")
+    on, off = reference.blocks(graph)
+    assert on.dtype == off.dtype == torch.float32
+    torch.testing.assert_close(on[0, 0, 0], torch.tensor(c))
+    torch.testing.assert_close(off[:, 0, 0], torch.full((2,), c * .5))
+    (on.sum() + off.sum()).backward()
+    for block in (graph.Hon0, graph.Hoff0, graph.Sgon, graph.Sgoff):
+        assert block.dtype == torch.float16
+        assert torch.isfinite(block.grad).all() and block.grad.abs().sum() > 0

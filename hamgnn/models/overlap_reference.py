@@ -9,6 +9,7 @@ import torch
 from torch import Tensor, distributed as dist, nn
 
 from ..utils.periodic import validate_cartesian_shifts
+from ..utils.reference_layout import derivative_rows
 
 
 HARTREE_TO_EV = 27.211386245988
@@ -136,21 +137,39 @@ def _pairs(data, n, allow_half):
     inv = getattr(data, "inv_edge_idx", None)
     if inv is not None and (inv.dtype != torch.long or not torch.equal(inv, local)):
         raise ValueError("inv_edge_idx does not match reverse periodic images")
+    cell = getattr(data, "cell", None)
+    if cell is not None:
+        count = getattr(data, "num_graphs", 1)
+        if (not isinstance(cell, Tensor) or cell.shape not in ((3 * count, 3), (count, 3, 3))
+                or not torch.isfinite(cell).all()):
+            raise ValueError("expected one finite 3 by 3 cell per structure")
+        # PyG concatenates [3,3] cells in three rows and [1,3,3] cells in one.
+        slices = getattr(data, "_slice_dict", None)
+        if slices and "cell" in slices:
+            rows = 3 if cell.ndim == 2 else 1
+            if not (slices["cell"].diff() == rows).all():
+                raise ValueError("expected one cell per structure before batching")
     if getattr(data, "nbr_shift", None) is not None:
         cart = data.nbr_shift
         paired = reverse >= 0
         if (cart.shape != (e, 3) or not torch.isfinite(cart).all()
                 or not torch.allclose(cart[paired], -cart[reverse[paired]], atol=1e-6)):
             raise ValueError("expected finite opposite nbr_shift on reverse edges")
-        cell = getattr(data, "cell", None)
         if cell is not None:
-            count = getattr(data, "num_graphs", 1)
-            if (not isinstance(cell, Tensor) or cell.shape not in ((3 * count, 3), (count, 3, 3))
-                    or not torch.isfinite(cell).all()):
-                raise ValueError("expected one finite 3 by 3 cell per structure")
             validate_cartesian_shifts(shift, cart, cell.reshape(count, 3, 3),
                                       None if batch is None else batch[src])
     return src, dst, reverse
+
+
+def validate_spin_partitions(data):
+    """Check one spin per atom before magnetic masks or exchange use the rows."""
+    slices = getattr(data, "_slice_dict", None)
+    n = len(data.z)
+    for name, shape in (("spin_length", (n,)), ("spin_vec", (n, 3))):
+        if _tensor(data, name).shape != shape:
+            raise ValueError(f"expected {name} of shape {shape}")
+        if slices and name in slices and not torch.equal(slices[name], slices["z"]):
+            raise ValueError(f"{name} rows do not match z in every structure")
 
 
 def _check_block_partitions(data):
@@ -199,19 +218,15 @@ def _check_block_partitions(data):
 
 def overlap_derivative(data, name, valid):
     """Validate optional Cartesian overlap derivatives before the reciprocal split."""
-    x = _tensor(data, name)
     rows, d, _ = valid.shape
-    # Flattened storage uses Cartesian components as the fastest varying axis.
-    layouts = ((rows, d * d, 3), (rows, d, d, 3), (rows, d * d * 3))
-    if not x.is_floating_point() or x.shape not in layouts:
-        raise ValueError(f"invalid {name}, expected Cartesian-last derivatives with shape in {layouts}")
-    x = x.reshape(rows, d * d, 3).masked_fill(~valid.flatten(1)[:, :, None], 0.)
+    x = derivative_rows(_tensor(data, name), name, rows, d)
+    x = x.masked_fill(~valid.flatten(1)[:, :, None], 0.)
     if not torch.isfinite(x).all():
         raise ValueError(f"{name} must be finite on valid orbitals")
     return x
 
 
-def _matrix(data, name, valid, reverse, channels, *, fitting):
+def _matrix(data, name, valid, reverse, channels, *, dtype=None):
     """Discard padding before testing finiteness and Hermiticity."""
     x = _tensor(data, name)
     n, d, _ = valid.shape
@@ -219,8 +234,8 @@ def _matrix(data, name, valid, reverse, channels, *, fitting):
         x = x[:, None]
     if not x.is_floating_point() or x.shape != (n, channels, d * d):
         raise ValueError(f"invalid {name}, expected float blocks [{n},{channels},{d * d}]")
-    if fitting:
-        x = x.double()
+    if dtype is not None:
+        x = x.to(dtype=dtype)
     x = x.masked_fill(~valid.flatten(1)[:, None], 0.)
     if not torch.isfinite(x).all():
         raise ValueError(f"{name} must be finite on valid orbitals")
@@ -235,8 +250,8 @@ def _matrix(data, name, valid, reverse, channels, *, fitting):
 def physical_blocks(data, prefix, on_mask, off_mask, reverse):
     """Check physical H or S on the same active slots as the reference fit."""
     channels = 2 if prefix == "H" else 1
-    on = _matrix(data, prefix + "on", on_mask, None, channels, fitting=False)
-    off = _matrix(data, prefix + "off", off_mask, reverse, channels, fitting=False)
+    on = _matrix(data, prefix + "on", on_mask, None, channels)
+    off = _matrix(data, prefix + "off", off_mask, reverse, channels)
     if channels == 1:
         return on[:, 0], off[:, 0]
     return on, off
@@ -329,7 +344,7 @@ class OverlapReference(nn.Module):
             raise ValueError("external envelope disagrees with the overlap reference taper")
         return envelope[:, None, None]
 
-    def _parts(self, data, *, fitting=False, envelope=None):
+    def _parts(self, data, *, fitting=False, envelope=None, dtype=None):
         z, valid = _tensor(data, "z"), _tensor(data, "reference_orbitals")
         if z.dtype != torch.long or z.ndim != 1 or not len(z) or (z < 1).any() or (z > 118).any():
             raise ValueError("expected a nonempty vector of atomic numbers")
@@ -341,6 +356,17 @@ class OverlapReference(nn.Module):
         _check_block_partitions(data)
         src, dst, reverse = _pairs(data, len(z), fitting)
         gate = self._gate(data, src, dst, reverse, envelope, fitting=fitting)
+        if fitting:
+            dtype = torch.float64
+        elif dtype is None:
+            # Standalone callers have no output head to define the precision.
+            dtype = torch.float32
+            for name in ("Hon0", "Hoff0", "Sgon", "Sgoff"):
+                dtype = torch.promote_types(dtype, _tensor(data, name).dtype)
+        else:
+            dtype = torch.promote_types(torch.float32, dtype)
+        if isinstance(gate, Tensor):
+            gate = gate.to(dtype=dtype)
         for kind, left, right, inv, f in (
             ("on", valid, valid, None, 1.),
             ("off", valid[src], valid[dst], reverse, gate),
@@ -349,10 +375,10 @@ class OverlapReference(nn.Module):
             h_name = "H" + kind + "0"
             h = _tensor(data, h_name)
             channels = 2 if h.ndim == 3 and h.size(1) == 2 else 1
-            h = _matrix(data, h_name, mask, inv, channels, fitting=fitting)
+            h = _matrix(data, h_name, mask, inv, channels, dtype=dtype)
             if channels == 2 and not torch.allclose(h[:, 0], h[:, 1], atol=1e-6):
                 raise ValueError(f"{h_name} must be shared by both spins")
-            s = _matrix(data, "Sg" + kind, mask, inv, 1, fitting=fitting)
+            s = _matrix(data, "Sg" + kind, mask, inv, 1, dtype=dtype)
             yield h.mean(1, keepdim=True), s, f, kind, mask, inv
 
     def residual_scale(self, data):
@@ -371,12 +397,15 @@ class OverlapReference(nn.Module):
         """Convert physical energy operands to the checkpoint's training unit."""
         return _EV[unit] / _EV[self.residual_unit]
 
-    def blocks(self, data, *, envelope=None):
-        """Return [N,1,nao²] and [E,1,nao²] in the graph's energy unit."""
+    def blocks(self, data, *, envelope=None, dtype=None):
+        """Return [N,1,nao²] and [E,1,nao²] in graph units, at least FP32."""
         if not self.ready:
             raise ValueError("fit the overlap reference on training data before prediction")
         c = self.coefficient * (_EV[self.unit] / _EV[_working_unit(data)])
-        return tuple(f * (h + c * s) for h, s, f, *_ in self._parts(data, envelope=envelope))
+        # Multiplication by a Python scalar would otherwise round c in Sg's
+        # storage dtype, which can change when a different crystal is batched.
+        parts = self._parts(data, envelope=envelope, dtype=dtype)
+        return tuple(f * (h + c * s) for h, s, f, *_ in parts)
 
     @torch.no_grad()
     def fit(self, train_data, *, device=None):
@@ -392,7 +421,7 @@ class OverlapReference(nn.Module):
                 data = train_data[index]
                 scale = _EV[_working_unit(data)] / _EV[self.unit]
                 for h, s, f, kind, mask, inv in self._parts(data, fitting=True):
-                    target = _matrix(data, "H" + kind, mask, inv, 2, fitting=True)
+                    target = _matrix(data, "H" + kind, mask, inv, 2, dtype=torch.float64)
                     weight = 1. if inv is None else 1. + (inv < 0)[:, None, None].double()
                     x = (f * s).expand_as(target)
                     y = target - f * h

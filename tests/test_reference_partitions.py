@@ -90,6 +90,50 @@ def test_image_shifts_cannot_move_between_crystals(reciprocal_head, field):
         reciprocal_head(batch, features(batch))
 
 
+@pytest.mark.parametrize("field", ["spin_vec", "spin_length"])
+def test_spin_rows_cannot_move_between_crystals(reciprocal_head, field):
+    a, b = site(), site()
+    # The total is still two atoms, but both spin rows belong to b.
+    a[field] = a[field][:0]
+    b[field] = b[field].repeat_interleave(2, dim=0)
+    b[field][0] *= -1 if field == "spin_vec" else 0
+    batch = Batch.from_data_list([a, b])
+    assert batch._slice_dict[field].diff().tolist() == [0, 2]
+    with pytest.raises(ValueError, match=field):
+        reciprocal_head(batch, features(batch))
+
+
+@pytest.mark.parametrize("field", ["spin_vec", "spin_length"])
+def test_single_crystal_spin_shape_checked_before_exchange(reciprocal_head, field):
+    batch = Batch.from_data_list([site()])
+    batch[field] = batch[field][:0]
+    with pytest.raises(ValueError, match=field):
+        reciprocal_head(batch, features(batch))
+
+
+@pytest.mark.parametrize("flat", [True, False])
+def test_cells_cannot_move_between_crystals(reciprocal_head, flat):
+    a, b = site(), site()
+    if flat:
+        a.cell, b.cell = a.cell[0], b.cell[0]
+    control = Batch.from_data_list([a, b])
+    assert reciprocal_head(control, features(control))["orbital_counts"].tolist() == [5, 5]
+    a.cell, b.cell = a.cell[:-1], torch.cat([a.cell[-1:], b.cell])
+    batch = Batch.from_data_list([a, b])
+    torch.testing.assert_close(batch.cell, control.cell)
+    with pytest.raises(ValueError, match="cell"):
+        reciprocal_head(batch, features(batch))
+
+
+def test_cell_shape_checked_without_cartesian_shifts_on_standalone_fit():
+    graph = site()
+    del graph.nbr_shift
+    assert OverlapReference().fit([graph]) == 0.
+    graph.cell = graph.cell.repeat(2, 1, 1)
+    with pytest.raises(ValueError, match="cell"):
+        OverlapReference().fit([graph])
+
+
 def derivative_site():
     graph = site()
     graph.dSon = torch.zeros(1, 169, 3)

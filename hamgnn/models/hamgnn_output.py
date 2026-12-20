@@ -24,7 +24,8 @@ from torch_geometric.nn import global_mean_pool
 from torch_scatter import scatter
 
 from .continuous_collinear import _finalize_collinear
-from .overlap_reference import OverlapReference, overlap_derivative, physical_blocks, reference_basis
+from .overlap_reference import (OverlapReference, overlap_derivative, physical_blocks,
+                                reference_basis, validate_spin_partitions)
 from ..nn.interaction_blocks import ResidualBlock
 from ..nn.tensor_decomposition import E3TensorDecomposition
 from ..physics.Clebsch_Gordan_coefficients import ClebschGordanCoefficients
@@ -3094,6 +3095,7 @@ class HamGNNPlusPlusOut(nn.Module):
                 raise ValueError("overlap_reference cannot use legacy H0 or label alignment")
             if ('Hon' in data) != ('Hoff' in data) or ('Son' in data) != ('Soff' in data):
                 raise ValueError("provide both onsite and offsite blocks or omit both")
+            validate_spin_partitions(data)
 
         # Data format compatibility handling
         if 'H0_u' in data:
