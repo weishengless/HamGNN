@@ -277,6 +277,23 @@ def collate_reference_graphs(graphs):
             if torch.is_tensor(block) and block.ndim == 3 and block.size(1) == 1:
                 data[key] = block[:, 0]
         prepared.append(data)
+
+    # PyG workers preallocate shared output using the first graph's dtype.
+    # Resolve precision per field before concatenation, including Sg used as S.
+    for key in ("Son", "Soff", "Sgon", "Sgoff", "dSon", "dSoff", "Hon0", "Hoff0", "Hon", "Hoff"):
+        blocks = [data[key] for data in prepared if key in data]
+        if not blocks:
+            continue
+        if len(blocks) != len(prepared):
+            raise ValueError(f"provide {key} for all crystals in a batch or none")
+        if any(not torch.is_tensor(x) or not x.is_floating_point() for x in blocks):
+            raise ValueError(f"{key} must contain floating-point blocks")
+        dtype = blocks[0].dtype
+        for block in blocks[1:]:
+            dtype = torch.promote_types(dtype, block.dtype)
+        for data, block in zip(prepared, blocks):
+            if block.dtype != dtype:
+                data[key] = block.to(dtype)
     return Batch.from_data_list(prepared)
 
 

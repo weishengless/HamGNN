@@ -10,7 +10,7 @@ from torch.utils.data import RandomSampler
 from torch_geometric.data import Batch
 from torch_geometric.loader import DataLoader
 
-from hamgnn.data.graph_data import graph_data_module
+from hamgnn.data.graph_data import collate_reference_graphs, graph_data_module
 from test_reference_spectra import features, head, site
 
 
@@ -109,3 +109,45 @@ def test_optional_overlap_layouts_and_worker_collation():
             collate(order)
     dm.reference_enabled = False
     assert isinstance(dm.train_dataloader(), DataLoader)
+
+
+def _collated_blocks(rows):
+    # Inspect the worker's actual PyG result, returning plain values to the parent.
+    batch = collate_reference_graphs(rows)
+    return {key: (str(batch[key].dtype), batch[key].tolist())
+            for key in ("Son", "Soff", "Sgon", "Sgoff", "dSon", "dSoff", "Hon0", "Hoff0", "Hon", "Hoff")}
+
+
+@pytest.mark.parametrize("low,high,value", [
+    (torch.float16, torch.float32, .9998),
+    (torch.float32, torch.float64, .99999998),
+])
+def test_worker_preserves_precision_in_both_orders(low, high, value):
+    a, b = site(2, 2), site(2, 2)
+    del a.Son, a.Soff
+    for graph, dtype in ((a, low), (b, high)):
+        for key in ("Sgon", "Sgoff", "Hon0", "Hoff0", "Hon", "Hoff"):
+            graph[key] = graph[key].to(dtype)
+        graph.dSon = torch.zeros(1, 169, 3, dtype=dtype)
+        graph.dSoff = torch.zeros(2, 169, 3, dtype=dtype)
+    b.Son, b.Soff = b.Son.to(high), b.Soff.to(high)
+    b.Son[0, 1] = b.Son[0, 13] = value
+    b.dSoff[0, 0, 1] = value
+    loader = torch.utils.data.DataLoader([a, b, b, a], batch_size=2, num_workers=1,
+                                         collate_fn=_collated_blocks)
+    batches = list(loader)
+    assert batches == [_collated_blocks([a, b]), _collated_blocks([b, a])]
+    for i, blocks in enumerate(batches):
+        assert all(dtype == str(high) for dtype, _ in blocks.values())
+        assert blocks["Son"][1][1 - i][1] == b.Son[0, 1].item() < 1.
+    assert a.Sgon.dtype == low and "Son" not in a
+
+
+@pytest.mark.parametrize("field", ["Son", "Soff", "Sgon", "Sgoff", "dSon", "dSoff", "Hon0", "Hoff0", "Hon", "Hoff"])
+def test_promotion_cannot_hide_an_integer_block(field):
+    a, b = graphs()
+    for graph in (a, b):
+        graph.dSon, graph.dSoff = torch.zeros(1, 169, 3), torch.zeros(2, 169, 3)
+    b[field] = b[field].long()
+    with pytest.raises(ValueError, match=field):
+        collate_reference_graphs([a, b])
