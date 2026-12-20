@@ -46,7 +46,7 @@ class PairGraphs:
     """Fixed topology with fresh autograd graphs for each envelope evaluation."""
 
     _environment: Any
-    output: Any
+    _output: Any
     rows: Tensor
     radii: Tensor
     cutoff: float
@@ -68,6 +68,14 @@ class PairGraphs:
         # detached gate or the saved tensors of an earlier backward pass.
         graph = copy(self._environment)
         graph.hamgnn_message_envelope = self._gate(graph, self.single_graph)
+        return graph
+
+    @property
+    def output(self):
+        # Indexing a differentiable shift creates an autograd node. Give each
+        # forward its own selection, just as we do for the message envelope.
+        graph = copy(self._output)
+        graph.nbr_shift = self._environment.nbr_shift[self.rows]
         return graph
 
     @property
@@ -144,7 +152,7 @@ def prepare_graphs(data, rows: Tensor, radii: Tensor, cutoff: float, width: floa
     env.edge_index = data.edge_index.long()
     out.edge_index = env.edge_index[:, rows]
     out.cell_shift = data.cell_shift[rows]
-    out.nbr_shift = data.nbr_shift[rows]
+    del out.nbr_shift  # Selected from the environment by PairGraphs.output.
     out.inv_edge_idx = reverse
     if getattr(data, "h0_independent", None) is not None:
         # Independent blocks on the environment graph follow the same directed
