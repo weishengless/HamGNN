@@ -1,5 +1,6 @@
 """CPU regressions for external graphs, periodic output rows and collinear spin."""
 from copy import deepcopy
+import pickle
 from types import SimpleNamespace
 
 import pytest
@@ -419,3 +420,23 @@ def test_reusing_periodic_topology_rebuilds_translation_gradients(early):
         torch.testing.assert_close(pair.output.nbr_shift, data.nbr_shift[[5, 4]])
         derivative, = torch.autograd.grad(pair.envelope.sum(), data.nbr_shift)
         torch.testing.assert_close(derivative, expected)
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+def test_cached_topology_uses_live_periodic_shifts(legacy):
+    data = sample()
+    data.nbr_shift[4:, 0] = torch.tensor([-3.5, 3.5])
+    pair = graphs(data, [5, 4])
+    if legacy:
+        # The previous pickle stored a materialized output view under "output".
+        pair.__dict__["output"] = pair.output
+        del pair._output
+    restored = pickle.loads(pickle.dumps(pair))
+    shifts = restored.environment.nbr_shift.requires_grad_()
+    expected = torch.zeros_like(shifts)
+    expected[4:, 0] = torch.tensor([1.875, -1.875])
+    for _ in range(2):
+        torch.testing.assert_close(restored.output.nbr_shift, shifts[[5, 4]])
+        torch.testing.assert_close(restored.envelope, torch.full((2,), .5))
+        grad, = torch.autograd.grad(restored.envelope.sum(), shifts)
+        torch.testing.assert_close(grad, expected)
