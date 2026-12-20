@@ -11,7 +11,7 @@ from contextlib import closing, contextmanager
 from copy import copy
 
 import lightning.pytorch as pl
-from torch_geometric.data import Data
+from torch_geometric.data import Batch, Data
 from torch_geometric.loader import DataLoader
 from typing import Union, Callable, Optional, List
 import numpy as np
@@ -251,6 +251,33 @@ def _validated_split_indices(splits, dataset_length, *, reference_enabled=False)
         seen.update(unique)
         result.append(rows)
     return tuple(result)
+
+
+def collate_reference_graphs(graphs):
+    """Resolve each crystal's overlap before PyG takes keys from the first graph."""
+    physical = any("Son" in graph for graph in graphs)
+    derivatives = "dSon" in graphs[0]
+    prepared = []
+    for graph in graphs:
+        if ("Son" in graph) != ("Soff" in graph):
+            raise ValueError("supply both Son and Soff per crystal, or neither")
+        if ("dSon" in graph) != derivatives or ("dSoff" in graph) != derivatives:
+            raise ValueError("supply both dSon and dSoff for all crystals in a batch, or neither")
+
+        # Only add the fallback to a mixed batch. Keep the original records
+        # untouched, including preloaded graphs and views in the dataset cache.
+        data = copy(graph)
+        if physical and "Son" not in data:
+            if "Sgon" not in data or "Sgoff" not in data:
+                raise ValueError("missing Sgon or Sgoff for the overlap fallback")
+            data.Son, data.Soff = data.Sgon, data.Sgoff
+        # Both supported single-channel layouts must concatenate along rows.
+        for key in ("Son", "Soff", "Sgon", "Sgoff"):
+            block = getattr(data, key, None)
+            if torch.is_tensor(block) and block.ndim == 3 and block.size(1) == 1:
+                data[key] = block[:, 0]
+        prepared.append(data)
+    return Batch.from_data_list(prepared)
 
 
 class _IndexedEvaluationGraphs(Dataset):
@@ -555,7 +582,7 @@ class graph_data_module(pl.LightningDataModule):
             'persistent_workers': self.persistent_workers if self.num_workers > 0 else False
         })
         
-        return DataLoader(self.train_data, **loader_kwargs)
+        return self._graph_loader(self.train_data, **loader_kwargs)
     
     def val_dataloader(self):
         return self._evaluation_dataloader(self.val_data, self.val_batch_size)
@@ -569,12 +596,18 @@ class graph_data_module(pl.LightningDataModule):
             batch_size = 1
             if getattr(getattr(self, "trainer", None), "world_size", 1) > 1:
                 dataset = _IndexedEvaluationGraphs(dataset)
-        return DataLoader(
+        return self._graph_loader(
             dataset, batch_size=batch_size, pin_memory=True, shuffle=False,
             num_workers=self.num_workers,
             prefetch_factor=self.prefetch_factor if self.num_workers > 0 else None,
             persistent_workers=self.persistent_workers if self.num_workers > 0 else False,
         )
+
+    def _graph_loader(self, dataset, **kwargs):
+        if self._uses_reference():
+            # PyG's DataLoader discards a custom collate_fn.
+            return torch.utils.data.DataLoader(dataset, collate_fn=collate_reference_graphs, **kwargs)
+        return DataLoader(dataset, **kwargs)
 
     def save_split(self, split_file):
         """

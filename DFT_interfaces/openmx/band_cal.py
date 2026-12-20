@@ -318,13 +318,12 @@ def main():
         for idx, data in enumerate(graph_dataset):
             # build crystal structure
             if independent:
-                from hamgnn.models.overlap_reference import HARTREE_TO_EV
+                from hamgnn.models.overlap_reference import HARTREE_TO_EV, independent_overlap
 
                 if data.reference_unit not in ("eV", "Hartree"):
                     raise ValueError("unknown energy unit on independent graph")
                 scale = HARTREE_TO_EV if data.reference_unit == "Hartree" else 1.
-            if independent and "Son" not in data:
-                Son, Soff = data.Sgon, data.Sgoff
+                Son, Soff = independent_overlap(data, nao_max)
             else:
                 Son, Soff = data.Son, data.Soff
             Son = Son.numpy().reshape(-1, nao_max, nao_max)

@@ -162,8 +162,8 @@ def prepare_graphs(data, rows: Tensor, radii: Tensor, cutoff: float, width: floa
             if block is None or len(block) != e:
                 raise ValueError(f"{field} must follow the environment edge order")
             setattr(out, field, block[rows])
-        # Keep optional fit targets aligned when fitting directly on PAO rows.
-        for field in ("Hoff", "Soff"):
+        # Keep optional targets and overlap derivatives aligned on PAO rows.
+        for field in ("Hoff", "Soff", "dSoff"):
             if getattr(data, field, None) is not None:
                 setattr(out, field, getattr(data, field)[rows])
     return PairGraphs(env, out, rows.clone(), radii, cutoff, width, single_graph)

@@ -24,7 +24,7 @@ from torch_geometric.nn import global_mean_pool
 from torch_scatter import scatter
 
 from .continuous_collinear import _finalize_collinear
-from .overlap_reference import OverlapReference, physical_blocks, reference_basis
+from .overlap_reference import OverlapReference, overlap_derivative, physical_blocks, reference_basis
 from ..nn.interaction_blocks import ResidualBlock
 from ..nn.tensor_decomposition import E3TensorDecomposition
 from ..physics.Clebsch_Gordan_coefficients import ClebschGordanCoefficients
@@ -3838,9 +3838,9 @@ class HamGNNPlusPlusOut(nn.Module):
                         spectral_data.Son = spectral_data.Son.to(collinear_onsite)
                         spectral_data.Soff = spectral_data.Soff.to(collinear_onsite)
                         if self.export_reciprocal_values:
-                            for field in ("dSon", "dSoff"):
+                            for field, mask in (("dSon", on_mask), ("dSoff", off_mask)):
                                 if field in spectral_data:
-                                    spectral_data[field] = spectral_data[field].to(collinear_onsite)
+                                    spectral_data[field] = overlap_derivative(data, field, mask).to(collinear_onsite)
                     lattice_vectors = spectral_data.cell
                     k_vectors = []
                     for idx in range(data.batch[-1] + 1):

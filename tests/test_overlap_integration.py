@@ -149,8 +149,10 @@ def test_physical_bands_inference_and_reciprocal_export():
 def test_continuous_selected_image_taper_and_derivatives():
     batch = Batch.from_data_list([example(labels=False)])
     batch.pos.requires_grad_()
+    batch.dSoff = torch.arange(4., dtype=batch.pos.dtype)[:, None, None].expand(-1, 169, 3)
     # Select the second image only, in reverse order. It has a gate of 1/2.
     selected = prepare_graphs(batch, torch.tensor([3, 2]), torch.full((2,), 1.5), 4., 1.)
+    torch.testing.assert_close(selected.output.dSoff, batch.dSoff[[3, 2]])
     model = head(dict(mode="fixed", coefficient=1., unit="Hartree", taper=TAPER))
     for p in model.parameters():
         torch.nn.init.zeros_(p)
