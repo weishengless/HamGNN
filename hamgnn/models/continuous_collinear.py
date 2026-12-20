@@ -53,6 +53,16 @@ class PairGraphs:
     width: float
     single_graph: bool
 
+    def __setstate__(self, state):
+        # Older caches stored the selected shifts on a public output graph.
+        # Reuse its topology only. Shift selection belongs to each forward.
+        if "output" in state and "_output" not in state:
+            state = state.copy()
+            graph = copy(state.pop("output"))
+            del graph.nbr_shift
+            state["_output"] = graph
+        self.__dict__.update(state)
+
     def _gate(self, graph, orbital_support):
         src, dst = graph.edge_index
         length = torch.linalg.vector_norm(graph.pos[dst] + graph.nbr_shift - graph.pos[src], dim=-1)
