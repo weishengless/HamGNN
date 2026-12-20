@@ -708,8 +708,8 @@ training subset before the first forward.
   derivative layouts and promotes each matrix and spin field to a common
   dtype. The reference uses the head's precision (at least FP32) for H0
   and Sg before multiplying by c. Fitting still uses FP64.
-- Reference validation and test loaders use one crystal per batch. The
-  default Hamiltonian MAE averages over active matrix entries in both spins,
+- The supplied reference validation and test loaders use one crystal per
+  batch. The default Hamiltonian MAE averages active entries in both spins,
   including onsite blocks and directed pairs. Both stages average equally over
   unique crystals, excluding distributed sampler padding. This includes
   `validation/total_loss` for checkpoint selection. Use the supplied data
@@ -724,7 +724,10 @@ training subset before the first forward.
   offsets to slice each crystal's rows before converting units. Custom
   matrix-only test loaders can batch multiple crystals of the same unit.
   Each offset interval includes one crystal's sites and directed edges.
-  Band export still requires a single crystal per batch.
+  With these custom loaders, the default Hamiltonian MAE averages active
+  entries within each batch and then weights batches equally. Use one
+  crystal per batch for equally weighted per-crystal metrics. Band export
+  still requires a single crystal per batch.
 - In a reused directory, cleanup removes only obsolete arrays recorded in the previous
   `.hamgnn-reference-exports.json` whose file identity and timestamps still
   match. Untracked files from older runs may remain. Reference filenames

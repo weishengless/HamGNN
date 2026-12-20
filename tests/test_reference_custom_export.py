@@ -5,6 +5,8 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
+from lightning.pytorch import Trainer
+from lightning.pytorch.loggers import CSVLogger
 from torch_geometric.loader import DataLoader
 
 from hamgnn.models.Model import Model
@@ -68,6 +70,27 @@ def test_custom_loader_crystal_slices(tmp_path, monkeypatch, matrix_head, labell
     for name, array in multi.items():
         for start, end in zip(offsets, offsets[1:]):
             np.testing.assert_array_equal(array[start:end], single[name][start:end])
+
+
+def test_custom_loader_mae_weights_batches_equally(tmp_path, monkeypatch, matrix_head):
+    isolated = _graph(2, labelled=True, ragged=True)
+    pair = _graph(1, labelled=True, ragged=True)
+    # One error-free row and four rows with unit error on every active entry.
+    for key in ("Hon", "Hoff"):
+        isolated[key] = isolated[key + "0"].clone()
+        pair[key] = pair[key + "0"].clone()
+        pair[key].view(-1, 2, 13, 13)[:, :, :5, :5] += 1.
+
+    loss = dict(metric=torch.nn.L1Loss(), prediction="hamiltonian", target="hamiltonian", loss_weight=1.)
+    model = Model(torch.nn.Identity(), matrix_head, [loss], [])
+    monkeypatch.setattr(model, "_plot_prediction_vs_target", lambda *a, **kw: None)
+    trainer = Trainer(accelerator="cpu", devices=1, logger=CSVLogger(str(tmp_path)),
+                      enable_checkpointing=False, enable_progress_bar=False)
+    # With two batches the first MAE is 4/5 and the last (one crystal) is zero.
+    for size, expected in [(1, 1 / 3), (2, 2 / 5)]:
+        loader = DataLoader([isolated, pair, isolated], batch_size=size)
+        result, = trainer.test(model, dataloaders=loader, verbose=False)
+        assert result["test/total_loss"] == pytest.approx(expected)
 
 
 @pytest.mark.parametrize("field", ["pred", "target"])
