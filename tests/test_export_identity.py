@@ -179,3 +179,25 @@ def test_replacement_during_content_check_survives(tmp_path, monkeypatch):
     publish(tmp_path, False)
     assert target.is_file()
     assert target.stat().st_ino != ino
+
+
+@pytest.mark.parametrize("restore", [False, True])
+def test_reused_digests(tmp_path, monkeypatch, restore):
+    cache = {}
+    target = tmp_path / "target_hamiltonian.npy"
+    first, second = np.array([11]), np.array([22])
+    for values in (first, second):
+        with export.staged_test_export(tmp_path, reference=True, digests=cache) as stage:
+            np.save(stage / target.name, values)
+
+    if restore:
+        # An external edit back to the first value must not match a stale digest.
+        before = target.stat()
+        np.save(target, first)
+        os.utime(target, ns=(before.st_atime_ns, before.st_mtime_ns))
+        freeze_ctime(monkeypatch, target, before)
+
+    publish(tmp_path, False)
+    assert target.exists() == restore
+    if restore:
+        np.testing.assert_array_equal(np.load(target), first)

@@ -221,6 +221,9 @@ def _publish(directory, stage, reference, digests):
 def staged_test_export(directory: Path, *, reference: bool, digests=None):
     """Serialize exporters, stage on the same filesystem, then replace entries."""
     with _exclusive_writer(directory), TemporaryDirectory(dir=directory, prefix=".hamgnn-") as tmp:
+        # array_file shares this mapping. Only this export's writes can supply digests.
+        if reference and digests is not None:
+            digests.clear()
         stage = Path(tmp)
         yield stage
         _publish(directory, stage, reference, {} if digests is None else digests)
