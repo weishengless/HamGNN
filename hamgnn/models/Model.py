@@ -6,12 +6,9 @@
 Defines :class:`Model` with optimizers, losses, metrics, and distributed training hooks.
 """
 
-import json
 import os
-import stat
-from contextlib import contextmanager, nullcontext
+from contextlib import nullcontext
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 import numpy as np
 import pandas as pd
 import torch
@@ -23,64 +20,9 @@ from torch.nn import functional as F
 import lightning.pytorch as pl
 from typing import List, Dict, Union, Callable, Optional, Any
 
+from ..utils.export_files import staged_test_export
 from ..utils.losses import RMSELoss, validate_reference_objectives
 from ..utils.visualization import scatter_plot
-
-
-@contextmanager
-def _atomic_output(path):
-    """Replace the destination entry itself, even if it is a link."""
-    stream = NamedTemporaryFile(dir=path.parent, delete=False)
-    try:
-        with stream:
-            yield stream
-        os.replace(stream.name, path)
-    finally:
-        Path(stream.name).unlink(missing_ok=True)
-
-
-def _file_identity(path):
-    try:
-        info = path.lstat()
-    except FileNotFoundError:
-        return None
-    if stat.S_ISREG(info.st_mode):
-        return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
-    return None
-
-
-def _refresh_reference_exports(directory, written, reference):
-    """Retire only unchanged arrays owned by the last reference export."""
-    manifest = directory / ".hamgnn-reference-exports.json"
-    previous = {}
-    if _file_identity(manifest) is not None:
-        try:
-            record = json.loads(manifest.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            record = None
-        if isinstance(record, dict) and isinstance(record.get("arrays"), dict):
-            previous = record["arrays"]
-            if not reference:
-                # A legacy export ends the reference run's ownership.
-                manifest.unlink(missing_ok=True)
-    if not reference:
-        return
-
-    # Never interpret arbitrary paths from a manifest as deletion candidates.
-    managed = {
-        f"{prefix}_{name}.npy"
-        for prefix in ("prediction", "target")
-        for name in ("hamiltonian", "band_energy", "band_gap")
-    }
-    managed.update(("prediction_band_offsets.npy", "prediction_k_vecs.npy"))
-    current = {name: _file_identity(directory / name) for name in managed & written}
-    with _atomic_output(manifest) as stream:
-        stream.write(json.dumps({"arrays": current}).encode("utf-8"))
-    for name in managed.intersection(previous) - written:
-        path = directory / name
-        identity = _file_identity(path)
-        if identity is not None and identity == previous[name]:
-            path.unlink(missing_ok=True)
 
 
 def _in_objective_unit(value, field, scale):
@@ -615,16 +557,6 @@ class Model(pl.LightningModule):
             log_dir = self.trainer.logger.log_dir
             os.makedirs(log_dir, exist_ok=True)
         
-            if "reference_unit" in test_step_outputs[0]:
-                # One graph per test step, now in split order without sampler padding.
-                metadata = dict(reference_unit=[step["reference_unit"] for step in test_step_outputs],
-                                residual_unit=self.output_module.overlap_reference.residual_unit)
-                if "hamiltonian" in test_step_outputs[0]["pred"]:
-                    rows = [len(step["pred"]["hamiltonian"]) for step in test_step_outputs]
-                    metadata["hamiltonian_offsets"] = np.cumsum([0] + rows, dtype=np.int64)
-                with _atomic_output(Path(log_dir) / "reference_units.npz") as stream:
-                    np.savez(stream, **metadata)
-
             self._save_predictions_and_targets(test_step_outputs, log_dir)
             if geometry_only:
                 return
@@ -632,17 +564,6 @@ class Model(pl.LightningModule):
             # Generate and log scatter plots
             self._plot_prediction_vs_target(test_step_outputs, mode='test')
         
-            # Save post-processed values if available
-            if self.post_processing is not None and any(
-                out.get('processed_values') is not None for out in test_step_outputs
-            ):
-                processed_values = np.concatenate([
-                    out.get('processed_values')["epc_mat"]
-                    for out in test_step_outputs
-                    if out.get('processed_values') is not None
-                ])
-                with _atomic_output(Path(log_dir) / "processed_values_epc_mat.npy") as stream:
-                    np.save(stream, processed_values)
         finally:
             self.test_step_outputs.clear()
 
@@ -887,26 +808,36 @@ class Model(pl.LightningModule):
         log_dir : str
             Directory to save the arrays
         """
-        directory = Path(log_dir)
-        written = set()
-
-        def save(filename, values):
-            with _atomic_output(directory / filename) as stream:
-                np.save(stream, values)
-            written.add(filename)
-
-        if "band_rows" in test_outputs[0]:
-            offsets = np.cumsum([0] + [step["band_rows"] for step in test_outputs], dtype=np.int64)
-            save("prediction_band_offsets.npy", offsets)
-            save("prediction_k_vecs.npy", np.stack([step["k_vecs"] for step in test_outputs]))
-
-        for field, prefix in (("pred", "prediction"), ("target", "target")):
-            if test_outputs[0][field] is None:
-                continue
-            for name in test_outputs[0][field]:
-                if all(name in step[field] for step in test_outputs):
-                    values = np.concatenate([step[field][name] for step in test_outputs])
-                    save(f"{prefix}_{name}.npy", values)
-
         reference = getattr(self.output_module, "overlap_reference", None)
-        _refresh_reference_exports(directory, written, reference is not None)
+        with staged_test_export(Path(log_dir), reference=reference is not None) as stage:
+            def save(filename, values):
+                with (stage / filename).open("xb") as stream:
+                    np.save(stream, values)
+
+            first = test_outputs[0]
+            if "reference_unit" in first:
+                # One crystal per step in split order without sampler padding.
+                metadata = dict(reference_unit=[step["reference_unit"] for step in test_outputs],
+                                residual_unit=reference.residual_unit)
+                if "hamiltonian" in first["pred"]:
+                    rows = [len(step["pred"]["hamiltonian"]) for step in test_outputs]
+                    metadata["hamiltonian_offsets"] = np.cumsum([0] + rows, dtype=np.int64)
+                with (stage / "reference_units.npz").open("xb") as stream:
+                    np.savez(stream, **metadata)
+
+            if "band_rows" in first:
+                rows = [step["band_rows"] for step in test_outputs]
+                save("prediction_band_offsets.npy", np.cumsum([0] + rows, dtype=np.int64))
+                save("prediction_k_vecs.npy", np.stack([step["k_vecs"] for step in test_outputs]))
+
+            for field, prefix in (("pred", "prediction"), ("target", "target")):
+                for name in first[field] or {}:
+                    if all(name in step[field] for step in test_outputs):
+                        values = np.concatenate([step[field][name] for step in test_outputs])
+                        save(f"{prefix}_{name}.npy", values)
+
+            if self.post_processing is not None and first["target"] is not None:
+                values = [step["processed_values"]["epc_mat"] for step in test_outputs
+                          if step.get("processed_values") is not None]
+                if values:
+                    save("processed_values_epc_mat.npy", np.concatenate(values))

@@ -666,7 +666,11 @@ training subset before the first forward.
   uses the geometry overlap for band calculations. Each graph must have
   the correct number of rows before batching. Active entries must be finite
   and Hermitian, including the transpose relation between reverse images.
-  The solver uses the reconstructed Hamiltonian's precision.
+  The independent band reader checks both the Hamiltonian (from the graph
+  or an external array) and the overlap before solving. The model solver
+  uses the reconstructed Hamiltonian's precision. A single training graph
+  may supply `node_counts` as an integer, scalar integer tensor or length-one
+  integer vector. Batched counts must agree with the actual atomic rows.
 - To skip fitting, replace the mapping with, for example,
   `{mode: fixed, coefficient: 0.25, unit: eV}`. The example is illustrative.
   The coefficient uses `unit` (default `eV`). The network learns corrections
@@ -690,12 +694,16 @@ training subset before the first forward.
   Select complete shells. The graph, head and checkpoint must agree.
 - For inference pack with `reference_only: true` as well, then run the
   checkpoint in test mode on the geometry-only dataset. Keep labelled and
-  unlabelled batches separate.
+  unlabelled batches separate. With `calculate_band_energy: false`,
+  geometry-only inference skips spectral outputs even when a checkpoint's
+  training loss list includes band energies or gaps.
 - The reference data module selects the overlap for each crystal before
   batching. When some crystals lack physical overlap blocks, custom loaders
   should use `hamgnn.data.graph_data.collate_reference_graphs` directly or
   as the `collate_fn` of `torch.utils.data.DataLoader`. PyG can discard
   optional fields missing from the first graph during ordinary collation.
+  The reference collator promotes floating-point blocks to a common dtype
+  per field before any worker allocates the batch.
 - Reference validation and test loaders use one crystal per batch. The
   default Hamiltonian MAE averages over active matrix entries in both spins,
   including onsite blocks and directed pairs. Both stages average equally over
@@ -712,8 +720,16 @@ training subset before the first forward.
   offsets to slice each crystal's rows before converting units. In a reused
   directory, cleanup removes only obsolete arrays recorded in the previous
   `.hamgnn-reference-exports.json` whose file identity and timestamps still
-  match. Untracked files from older runs may remain. New outputs replace
-  their destination entries without writing through symbolic links.
+  match. Untracked files from older runs may remain. Reference filenames
+  use lowercase field names. New files respect the creation umask. When
+  replacing regular outputs on POSIX, the exporter retains their permission
+  bits and rejects read-only files. It never writes through output symlinks.
+- Both reference and legacy test exporters lock the directory while staging
+  and publishing results. A simultaneous writer fails with a clear error.
+  Use separate directories for concurrent jobs. POSIX filesystems need
+  directory `flock` support. Files are replaced individually, so wait for
+  the job to succeed before reading the set. After interrupted publication,
+  rerun the export to finish cleanup using the recorded file identities.
 - With `calculate_band_energy: true`, labelled and unlabelled tests save the
   same prediction files even when the loss list omits band energy. A
   configured gap loss also exports `prediction_band_gap.npy` with or
@@ -739,7 +755,10 @@ training subset before the first forward.
   `band_counts` give the unpadded dimensions per crystal. The head stacks all
   spin-up crystals before all spin-down crystals in `HK` and `wavefunction`.
   `SK` and `dSK` are shared across spins. Without overlap derivatives, `dSK`
-  is `None`.
+  is `None`. Supply both `dSon` and `dSoff` or omit both. For basis size D,
+  use [rows, D², 3], [rows, D, D, 3] or [rows, 3D²] with the Cartesian
+  component varying fastest. Each structure needs one onsite row per atom
+  and one offsite row per directed image, in graph order.
 - Complex wavefunctions remain available from the head for analysis.
   Independent phases and rotations within degenerate subspaces make raw
   component errors ambiguous. Reference configurations reject `wavefunction`
