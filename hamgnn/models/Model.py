@@ -267,13 +267,21 @@ class Model(pl.LightningModule):
         pred = select(predictions, spec["prediction"])
         return (pred, select(batch, spec["target"])) if "target" in spec else (pred,)
 
+    def _export_fields(self, spec):
+        """Match reference filenames and plot keys to the physical output names."""
+        pred, target = spec["prediction"], spec["target"]
+        if getattr(self.output_module, "overlap_reference", None) is not None:
+            return pred.lower(), target.lower()
+        return pred, target
+
     def _labelled_arrays(self, batch, predictions):
         outputs, targets = {}, {}
         for spec in self.losses:
             if "target" in spec:
                 pred, target = self._criterion_inputs(batch, predictions, spec)
-                outputs[spec["prediction"]] = pred.detach().cpu().numpy()
-                targets[spec["target"]] = target.detach().cpu().numpy()
+                pred_key, target_key = self._export_fields(spec)
+                outputs[pred_key] = pred.detach().cpu().numpy()
+                targets[target_key] = target.detach().cpu().numpy()
         return outputs, targets
 
     def _criterion_value(self, batch, predictions, spec, *, loss):
@@ -509,11 +517,16 @@ class Model(pl.LightningModule):
         reference = getattr(self.output_module, "overlap_reference", None)
         if reference is not None and "Hon" not in batch:
             outputs_pred, outputs_target, row_metrics = {}, None, None
+            bands_enabled = getattr(self.output_module, "calculate_band_energy", True)
             # Select the same physical entries as labelled exports, including
             # the validity check for an explicitly requested band gap.
             for spec in self.losses or ():
                 if "target" in spec:
-                    name = spec["prediction"]
+                    name, _ = self._export_fields(spec)
+                    # Geometry-only inference may disable bands while reusing
+                    # the loss list from spectral training.
+                    if not bands_enabled and name in ("band_energy", "band_gap"):
+                        continue
                     pred, = self._criterion_inputs(batch, predictions, {"prediction": name})
                     outputs_pred[name] = pred.detach().cpu().numpy()
         else:
@@ -843,8 +856,7 @@ class Model(pl.LightningModule):
 
         for loss_dict in self.losses:
             if "target" in loss_dict:
-                pred_key = loss_dict["prediction"]
-                target_key = loss_dict["target"]
+                pred_key, target_key = self._export_fields(loss_dict)
                 
                 # Skip if this prediction or target isn't in the outputs
                 if not all(pred_key in out['pred'] and target_key in out['target'] for out in step_outputs):

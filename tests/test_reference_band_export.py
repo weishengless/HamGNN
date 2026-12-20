@@ -89,3 +89,67 @@ def test_geometry_gap_requires_an_empty_band_only_when_requested():
     model.losses = specs
     with pytest.raises(ValueError, match="occupied and an empty band"):
         model.test_step(Batch.from_data_list([data]), 1)
+
+
+def _reference_site(labelled):
+    data = site(2, 2)
+    data.node_attr = torch.zeros(1, CHANNELS.dim)
+    data.edge_attr = torch.zeros(2, CHANNELS.dim)
+    if not labelled:
+        for key in ("Hon", "Hoff", "Son", "Soff"):
+            del data[key]
+    return Batch.from_data_list([data])
+
+
+@pytest.mark.parametrize("field", ["band_energy", "band_gap"])
+@torch.no_grad()
+def test_geometry_matrix_inference_keeps_spectral_training_losses(tmp_path, field):
+    specs = [dict(metric=torch.nn.L1Loss(), prediction=k, target=k, loss_weight=1.)
+             for k in ("hamiltonian", field)]
+    model = Model(torch.nn.Identity(), head(2, bands=False), specs, []).eval()
+    model.trainer = SimpleNamespace(logger=SimpleNamespace(log_dir=tmp_path))
+    model.test_step(_reference_site(False), 0)
+    model.on_test_epoch_end()
+    assert {p.name for p in tmp_path.glob("*.npy")} == {"prediction_hamiltonian.npy"}
+    assert np.load(tmp_path / "prediction_hamiltonian.npy").shape == (3, 2, 169)
+
+
+@pytest.mark.parametrize("labelled", [False, True])
+@torch.no_grad()
+def test_mixed_case_reference_exports_and_refresh(tmp_path, monkeypatch, labelled):
+    fields = ("Hamiltonian", "Band_Energy", "Band_Gap")
+    specs = [dict(metric=torch.nn.L1Loss(), prediction=k, target=k.upper(), loss_weight=1.)
+             for k in fields]
+    model = Model(torch.nn.Identity(), head(2), specs, []).eval()
+    for parameter in model.parameters():
+        parameter.zero_()
+    plots = []
+    experiment = SimpleNamespace(add_figure=lambda name, *a, **kw: plots.append(name))
+    logger = SimpleNamespace(log_dir=tmp_path, experiment=experiment)
+    model.trainer = SimpleNamespace(logger=logger, global_step=0)
+    monkeypatch.setattr("hamgnn.models.Model.scatter_plot", lambda *a, **kw: None)
+    monkeypatch.setattr(model, "log", lambda *a, **kw: None)
+    model.test_step(_reference_site(labelled), 0)
+    model.on_test_epoch_end()
+    expected = {"prediction_band_offsets.npy", "prediction_k_vecs.npy"}
+    for field in fields:
+        expected.add(f"prediction_{field.lower()}.npy")
+        if labelled:
+            expected.add(f"target_{field.lower()}.npy")
+    assert {p.name for p in tmp_path.glob("*.npy")} == expected
+    assert plots == ([f"test/PredVSTarget_{k.lower()}" for k in fields] if labelled else [])
+    model.output_module.calculate_band_energy = False
+    model.losses = specs[:1]
+    model.test_step(_reference_site(False), 0)
+    model.on_test_epoch_end()
+    assert {p.name for p in tmp_path.glob("*.npy")} == {"prediction_hamiltonian.npy"}
+
+
+def test_legacy_export_preserves_configured_case():
+    output = torch.nn.Identity()
+    output.derivative = False
+    model = Model(torch.nn.Identity(), output, [dict(prediction="Hamiltonian", target="HAMILTONIAN")], [])
+    fields = {"hamiltonian": torch.ones(2)}
+    pred, target = model._labelled_arrays(fields, fields)
+    assert set(pred) == {"Hamiltonian"}
+    assert set(target) == {"HAMILTONIAN"}
