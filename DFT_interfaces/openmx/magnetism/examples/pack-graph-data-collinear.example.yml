@@ -14,5 +14,7 @@ graph_data:
   std_file_name: openmx.std
   scfout_file_name: openmx.scfout
   h0_scfout_file_name: overlap.scfout
+  independent_reference: false  # true for shared geometry-only H0 and Sg
+  reference_only: false         # also set true to pack inference graphs without SCF files
   out_file_name: openmx.out
   max_scf_iterations: 250

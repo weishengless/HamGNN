@@ -7,17 +7,30 @@ Defines :class:`Model` with optimizers, losses, metrics, and distributed trainin
 """
 
 import os
+from contextlib import nullcontext
+from pathlib import Path
 import numpy as np
 import pandas as pd
 import torch
 import torch.distributed as dist
 import torch.nn as nn
 import torch.optim as optim
+from torch.utils.data import BatchSampler, DistributedSampler
 from torch.nn import functional as F
 import lightning.pytorch as pl
 from typing import List, Dict, Union, Callable, Optional, Any
 
+from ..utils.export_files import staged_test_export
+from ..utils.losses import RMSELoss, validate_reference_objectives
 from ..utils.visualization import scatter_plot
+
+
+def _in_objective_unit(value, field, scale):
+    """Convert only energies, leaving graph-unit tensors and exports untouched."""
+    if scale != 1. and field.lower() in ("hamiltonian", "band_energy", "band_gap",
+                                         "band_energy_up", "band_energy_down"):
+        return value * scale
+    return value
 
 
 class Model(pl.LightningModule):
@@ -87,6 +100,8 @@ class Model(pl.LightningModule):
         super().__init__()
         self.representation = representation
         self.output_module = output
+        if getattr(output, "overlap_reference", None) is not None:
+            validate_reference_objectives(losses, validation_metrics)
         self.losses = losses
         self.metrics = validation_metrics
         
@@ -117,6 +132,22 @@ class Model(pl.LightningModule):
         self.requires_derivatives = self.output_module.derivative
         self.validation_step_outputs = []
         self.test_step_outputs = []
+
+    def on_fit_start(self) -> None:
+        """Fit on the complete training subset before sanity checks or updates."""
+        reference = getattr(self.output_module, "overlap_reference", None)
+        if reference is None:
+            return
+        module = self.trainer.datamodule
+        source = (module.reference_train_data() if hasattr(module, "reference_train_data")
+                  else nullcontext(getattr(module, "train_data", None)))
+        with source as train:
+            # Strategies that restore later must use the saved scalar too.
+            if reference.ready or self.trainer.ckpt_path:
+                return
+            if train is None:
+                raise ValueError("overlap_reference fit requires datamodule.train_data")
+            reference.fit(train, device=self.device)
 
     def on_load_checkpoint(self, checkpoint: Dict[str, Any]) -> None:
         """Preserve top-level epoch counters from pre-1.6 checkpoints."""
@@ -157,9 +188,108 @@ class Model(pl.LightningModule):
 
         return merged_outputs
 
+    @staticmethod
+    def _criterion_inputs(batch, predictions, spec):
+        """Use only physical entries for losses, metrics and labelled exports."""
+        def select(source, name):
+            name = name.lower()
+            if name == "band_gap" and "band_gap_valid" in source and not source["band_gap_valid"].all():
+                raise ValueError("band_gap requires an occupied and an empty band for every structure")
+            value = source[name]
+            if name == "wavefunction" and "band_counts" in predictions and value.ndim == 4:
+                # [all spin-up crystals, all spin-down crystals] x k x band x orbital
+                bands = predictions["band_counts"].repeat(2)
+                orbitals = predictions["orbital_counts"].repeat(2)
+                active_bands = torch.arange(value.size(2), device=value.device) < bands[:, None]
+                active_orbitals = torch.arange(value.size(3), device=value.device) < orbitals[:, None]
+                mask = active_bands[:, None, :, None] & active_orbitals[:, None, None, :]
+                return value.masked_select(mask)
+            return value
+
+        pred = select(predictions, spec["prediction"])
+        return (pred, select(batch, spec["target"])) if "target" in spec else (pred,)
+
+    def _export_fields(self, spec):
+        """Match reference filenames and plot keys to the physical output names."""
+        pred, target = spec["prediction"], spec["target"]
+        if getattr(self.output_module, "overlap_reference", None) is not None:
+            return pred.lower(), target.lower()
+        return pred, target
+
+    def _labelled_arrays(self, batch, predictions):
+        outputs, targets = {}, {}
+        for spec in self.losses:
+            if "target" in spec:
+                pred, target = self._criterion_inputs(batch, predictions, spec)
+                pred_key, target_key = self._export_fields(spec)
+                outputs[pred_key] = pred.detach().cpu().numpy()
+                targets[target_key] = target.detach().cpu().numpy()
+        return outputs, targets
+
+    def _criterion_value(self, batch, predictions, spec, *, loss):
+        """Use the same valid-entry denominator for reference losses and metrics."""
+        fn = spec["metric"]
+        field = spec["prediction"].lower()
+        inputs = self._criterion_inputs(batch, predictions, spec)
+        # Also guard custom loops that replace the configured objective after setup.
+        reference = getattr(self.output_module, "overlap_reference", None)
+        if reference is not None:
+            if any(torch.is_tensor(x) and x.is_complex() for x in inputs):
+                validate_reference_objectives([spec])
+            # Convert both operands before nonlinear reductions such as MSE.
+            scale = reference.objective_scale(reference.objective_input_unit(batch))
+            inputs = tuple(_in_objective_unit(x, spec[key], scale)
+                           for x, key in zip(inputs, ("prediction", "target")))
+            if field == "hamiltonian" and len(inputs) == 2:
+                # MSE backward requires matching dtypes even with FP64 labels.
+                pred, target = inputs
+                inputs = pred, target.to(dtype=pred.dtype)
+        value = fn(*inputs)
+        if "target" not in spec:
+            return value
+        if reference is None:
+            # Preserve the original loss-only sparsity correction for legacy heads.
+            if loss and field in ("hamiltonian", "hamiltonian_real", "hamiltonian_imag"):
+                value = value * predictions.get("sparsity_ratio", 1.)
+            return value
+        if field != "hamiltonian":
+            return value
+
+        # The head zeros inactive rows/columns of both tensors before reduction.
+        # Count valid sites and directed pairs without allocating a dense mask.
+        rms = isinstance(fn, RMSELoss)
+        if not rms and not (isinstance(fn, (nn.L1Loss, nn.MSELoss)) and fn.reduction == "mean"):
+            return value
+        if "reference_orbitals" in batch and "edge_index" in batch:
+            n = batch["reference_orbitals"].sum(dim=1)
+            src, dst = batch["edge_index"]
+            active = n.square().sum() + (n[src] * n[dst]).sum()
+            # Each block contains the same active orbitals for both spin channels.
+            # Counts can exceed the FP16 range even for modest supercells.
+            ratio = inputs[0].numel() / (active * inputs[0].size(1))
+        else:
+            ratio = predictions.get("sparsity_ratio", 1.)
+        return value * (ratio ** 0.5 if rms else ratio)
+
+    def _criterion_key(self, mode, kind, spec):
+        fn = spec["metric"]
+        name = getattr(fn, "name", type(fn).__name__.split(".")[-1])
+        if getattr(self.output_module, "overlap_reference", None) is not None:
+            mode = f"{mode}/{kind}"
+        return f"{mode}/{name}_{spec['prediction']}"
+
+    def _epoch_metric(self, name, value, row_metrics):
+        """Defer indexed evaluation logs until sampler padding has been removed."""
+        if row_metrics is None:
+            reference_test = name.startswith("test/") and getattr(self.output_module, "overlap_reference", None) is not None
+            self.log(name, value, on_step=False, on_epoch=True, sync_dist=self._use_sync_dist(),
+                     batch_size=1 if reference_test else None)
+        else:
+            row_metrics.append((name, float(value.detach()) if torch.is_tensor(value) else value))
+
     def calculate_loss(self, batch: Dict[str, torch.Tensor], 
                        predictions: Dict[str, torch.Tensor], 
-                       mode: str) -> torch.Tensor:
+                       mode: str, *, row_metrics=None) -> torch.Tensor:
         """
         Calculate the total loss by summing weighted individual loss components.
         
@@ -180,34 +310,10 @@ class Model(pl.LightningModule):
         total_loss = torch.tensor(0.0, device=self.device)
         
         for loss_dict in self.losses:
-            loss_fn = loss_dict["metric"]
-            
-            if "target" in loss_dict:
-                prediction = predictions[loss_dict["prediction"].lower()]
-                target = batch[loss_dict["target"].lower()]
-                component_loss = loss_fn(prediction, target)
-                
-                # Apply sparsity correction if available and applicable
-                if ('sparsity_ratio' in predictions and 
-                    loss_dict["prediction"].lower() in ['hamiltonian', 'hamiltonian_real', 'hamiltonian_imag']):
-                    sparsity_ratio = predictions['sparsity_ratio']
-                    component_loss = component_loss * sparsity_ratio
-            else:
-                component_loss = loss_fn(predictions[loss_dict["prediction"].lower()])
-                
-            # Weight and add the loss component
+            component_loss = self._criterion_value(batch, predictions, loss_dict, loss=True)
             total_loss += loss_dict["loss_weight"] * component_loss
-            
-            # Log the individual loss component
-            loss_name = getattr(loss_fn, "name", type(loss_fn).__name__.split(".")[-1])
-            self.log(
-                f"{mode}/{loss_name}_{loss_dict['prediction']}",
-                component_loss,
-                on_step=False,
-                on_epoch=True,
-                sync_dist=self._use_sync_dist(),
-            )
-            
+            self._epoch_metric(self._criterion_key(mode, "loss", loss_dict), component_loss, row_metrics)
+
         return total_loss
 
     def training_step(self, batch: Dict[str, torch.Tensor], batch_idx: int) -> torch.Tensor:
@@ -239,6 +345,31 @@ class Model(pl.LightningModule):
         )
         return loss
 
+    def _validation_row(self, batch, batch_idx):
+        """Identify repeated reference crystals without guessing a custom sampler's order."""
+        if getattr(self.output_module, "overlap_reference", None) is None:
+            return None
+        if hasattr(batch, "hamgnn_export_row"):
+            return int(batch.hamgnn_export_row.item())
+
+        # Trainer.validate may receive a standalone loader instead of our data module.
+        loader = getattr(self.trainer, "val_dataloaders", None)
+        single = getattr(loader, "batch_size", None) == 1
+        world = getattr(self.trainer, "world_size", 1)
+        if world == 1:
+            return batch_idx if single else None
+        sampler = getattr(loader, "sampler", None)
+        if (type(sampler) is DistributedSampler and sampler.num_replicas == world
+                and type(loader.batch_sampler) is BatchSampler and getattr(loader, "in_order", True)):
+            # DistributedSampler pads by cycling the start of its global index
+            # list, then takes strided shards. This also holds after shuffling.
+            if single:
+                return (batch_idx * world + sampler.rank) % len(sampler.dataset)
+            if sampler.total_size <= len(sampler.dataset):
+                return None
+        raise ValueError("distributed reference validation requires graph_data_module "
+                         "or a standard DistributedSampler with batch_size=1")
+
     def validation_step(self, batch: Dict[str, torch.Tensor], batch_idx: int) -> Dict:
         """
         Perform a single validation step.
@@ -258,36 +389,22 @@ class Model(pl.LightningModule):
         # Enable gradients if required for derivatives
         torch.set_grad_enabled(self.requires_derivatives)
         
+        row = self._validation_row(batch, batch_idx)
         self._enable_position_gradients(batch)
         predictions = self(batch)
         
-        val_loss = self.calculate_loss(batch, predictions, 'validation')
-        self.log(
-            "validation/total_loss",
-            val_loss,
-            on_step=False,
-            on_epoch=True,
-            prog_bar=False,
-            sync_dist=self._use_sync_dist(),
-        )
-        self.log(
-            "validation_total_loss",
-            val_loss,
-            on_step=False,
-            on_epoch=True,
-            prog_bar=False,
-            sync_dist=self._use_sync_dist(),
-        )
-        self.log_metrics(batch, predictions, 'validation')
-        
-        # Collect outputs for epoch-end processing
-        outputs_pred, outputs_target = {}, {}
-        for loss_dict in self.losses:
-            if "target" in loss_dict:
-                outputs_pred[loss_dict["prediction"]] = predictions[loss_dict["prediction"].lower()].detach().cpu().numpy()
-                outputs_target[loss_dict["target"]] = batch[loss_dict["target"].lower()].detach().cpu().numpy()
-                
-        step_output = {'pred': outputs_pred, 'target': outputs_target}
+        row_metrics = [] if row is not None else None
+        val_loss = self.calculate_loss(batch, predictions, "validation", row_metrics=row_metrics)
+        # Both the checkpoint monitor and its filename use the same loss.
+        for name in ("validation/total_loss", "validation_total_loss"):
+            self._epoch_metric(name, val_loss, row_metrics)
+        self.log_metrics(batch, predictions, "validation", row_metrics=row_metrics)
+
+        outputs_pred, outputs_target = self._labelled_arrays(batch, predictions)
+        step_output = {"pred": outputs_pred, "target": outputs_target}
+        self._record_energy_unit(batch, step_output)
+        if row is not None:
+            step_output.update(row=row, local_step=batch_idx, metrics=row_metrics)
         self.validation_step_outputs.append(step_output)
         return step_output
 
@@ -296,7 +413,7 @@ class Model(pl.LightningModule):
 
     def on_validation_epoch_end(self) -> None:
         try:
-            gathered = self._gather_step_outputs(list(self.validation_step_outputs))
+            gathered = self._gather_evaluation_outputs(self.validation_step_outputs)
             if (
                 not self.trainer.sanity_checking
                 and self._is_global_zero()
@@ -339,62 +456,125 @@ class Model(pl.LightningModule):
         else:
             predictions = self(batch)
         
-        test_loss = self.calculate_loss(batch, predictions, 'test')
-        self.log(
-            "test/total_loss",
-            test_loss,
-            on_step=False,
-            on_epoch=True,
-            sync_dist=self._use_sync_dist(),
-        )
-        self.log_metrics(batch, predictions, "test")
-        
-        # Collect outputs for epoch-end processing
-        outputs_pred, outputs_target = {}, {}
-        for loss_dict in self.losses:
-            if "target" in loss_dict:
-                outputs_pred[loss_dict["prediction"]] = predictions[loss_dict["prediction"].lower()].detach().cpu().numpy()  
-                outputs_target[loss_dict["target"]] = batch[loss_dict["target"].lower()].detach().cpu().numpy()
-                
+        reference = getattr(self.output_module, "overlap_reference", None)
+        if reference is not None and "Hon" not in batch:
+            outputs_pred, outputs_target, row_metrics = {}, None, None
+            bands_enabled = getattr(self.output_module, "calculate_band_energy", True)
+            # Select the same physical entries as labelled exports, including
+            # the validity check for an explicitly requested band gap.
+            for spec in self.losses or ():
+                if "target" in spec:
+                    name, _ = self._export_fields(spec)
+                    # Geometry-only inference may disable bands while reusing
+                    # the loss list from spectral training.
+                    if not bands_enabled and name in ("band_energy", "band_gap"):
+                        continue
+                    pred, = self._criterion_inputs(batch, predictions, {"prediction": name})
+                    outputs_pred[name] = pred.detach().cpu().numpy()
+        else:
+            row_metrics = [] if hasattr(batch, "hamgnn_export_row") else None
+            test_loss = self.calculate_loss(batch, predictions, 'test', row_metrics=row_metrics)
+            self._epoch_metric("test/total_loss", test_loss, row_metrics)
+            self.log_metrics(batch, predictions, "test", row_metrics=row_metrics)
+            outputs_pred, outputs_target = self._labelled_arrays(batch, predictions)
+
+        # Physical reference predictions are test products even when they
+        # have no corresponding loss. Targets and plots remain loss-driven.
+        if reference is not None:
+            for name in ("hamiltonian", "band_energy"):
+                if name not in outputs_pred and predictions.get(name) is not None:
+                    outputs_pred[name] = predictions[name].detach().cpu().numpy()
+
         step_output = {
             'pred': outputs_pred,
             'target': outputs_target,
             'processed_values': processed_values
         }
-        self.test_step_outputs.append(step_output)
+        if row_metrics is not None:
+            step_output["metrics"] = row_metrics
+        self._collect_test_output(batch, step_output)
         return step_output
+
+    def _record_energy_unit(self, batch, output):
+        reference = getattr(self.output_module, "overlap_reference", None)
+        if reference is not None:
+            output["reference_unit"] = reference.objective_input_unit(batch)
+
+    def _collect_test_output(self, batch, output):
+        self._record_energy_unit(batch, output)
+        if hasattr(batch, "hamgnn_export_row"):
+            output["row"] = int(batch.hamgnn_export_row.item())
+            output["local_step"] = len(self.test_step_outputs)
+        if getattr(self.output_module, "overlap_reference", None) is not None:
+            bands = next((v for k, v in output["pred"].items() if k.lower() == "band_energy"), None)
+            if bands is not None:
+                if batch.k_vecs.shape[0] != 1:
+                    raise ValueError("reference band export requires one structure per test batch")
+                output["k_vecs"] = batch.k_vecs[0].detach().cpu().numpy()
+                output["band_rows"] = len(bands)
+            elif "hamiltonian" in output["pred"] and getattr(batch, "num_graphs", 1) > 1:
+                # The collinear head already interleaves sites and directed
+                # pairs by crystal. Preserve those boundaries for custom loaders.
+                rows = torch.bincount(batch.batch, minlength=batch.num_graphs)
+                if getattr(batch, "edge_index", None) is not None:
+                    rows += torch.bincount(batch.batch[batch.edge_index[0]], minlength=batch.num_graphs)
+                counts = rows.tolist()
+                for arrays in (output["pred"], output["target"]):
+                    if arrays and "hamiltonian" in arrays and len(arrays["hamiltonian"]) != sum(counts):
+                        raise ValueError("Hamiltonian rows must match sites and directed pairs per batch")
+                output["hamiltonian_rows"] = counts
+        self.test_step_outputs.append(output)
 
     def on_test_epoch_start(self) -> None:
         self.test_step_outputs.clear()
 
+    def _gather_evaluation_outputs(self, outputs):
+        """Log per-crystal metrics from the same unique rows used for plots and exports."""
+        gathered = self._gather_step_outputs(list(outputs))
+        if not gathered or "row" not in gathered[0]:
+            return gathered
+
+        # Undo rank-major gathering, keeping the first occurrence even when
+        # a later sampler copy has different random k-points.
+        by_row = {}
+        for step in sorted(gathered, key=lambda item: item["local_step"]):
+            by_row.setdefault(step["row"], step)
+        unique = [by_row[i] for i in sorted(by_row)]
+
+        # Each rank has the same unique structures after the gather.
+        metrics = {}
+        for step in unique:
+            for name, value in step.get("metrics", ()):
+                metrics.setdefault(name, []).append(value)
+        for name, values in metrics.items():
+            self.log(name, float(np.mean(values)), on_step=False, on_epoch=True,
+                     batch_size=1, sync_dist=False)
+        return unique
+
     def on_test_epoch_end(self) -> None:
         """Process and log test results at the end of testing."""
         try:
-            test_step_outputs = self._gather_step_outputs(list(self.test_step_outputs))
+            test_step_outputs = self._gather_evaluation_outputs(self.test_step_outputs)
+            if not test_step_outputs:
+                return
 
-            if not self._is_global_zero() or not test_step_outputs:
+            geometry_only = test_step_outputs[0]["target"] is None
+            if any((step["target"] is None) != geometry_only for step in test_step_outputs):
+                raise ValueError("cannot mix labelled and geometry-only test batches")
+            if not self._is_global_zero():
                 return
 
             # Create output directory if it doesn't exist
             log_dir = self.trainer.logger.log_dir
             os.makedirs(log_dir, exist_ok=True)
         
-            # Save predictions and targets
             self._save_predictions_and_targets(test_step_outputs, log_dir)
-        
+            if geometry_only:
+                return
+
             # Generate and log scatter plots
             self._plot_prediction_vs_target(test_step_outputs, mode='test')
         
-            # Save post-processed values if available
-            if self.post_processing is not None and any(
-                out.get('processed_values') is not None for out in test_step_outputs
-            ):
-                processed_values = np.concatenate([
-                    out.get('processed_values')["epc_mat"]
-                    for out in test_step_outputs
-                    if out.get('processed_values') is not None
-                ])
-                np.save(os.path.join(log_dir, 'processed_values_epc_mat.npy'), processed_values)
         finally:
             self.test_step_outputs.clear()
 
@@ -419,7 +599,7 @@ class Model(pl.LightningModule):
 
     def log_metrics(self, batch: Dict[str, torch.Tensor], 
                    predictions: Dict[str, torch.Tensor], 
-                   mode: str) -> None:
+                   mode: str, *, row_metrics=None) -> None:
         """
         Log evaluation metrics for the current batch.
         
@@ -433,26 +613,8 @@ class Model(pl.LightningModule):
             Current mode ('validation' or 'test')
         """
         for metric_dict in self.metrics:
-            metric_fn = metric_dict["metric"]
-            
-            if "target" in metric_dict:
-                prediction = predictions[metric_dict["prediction"].lower()]
-                target = batch[metric_dict["target"].lower()]
-                metric_value = metric_fn(prediction, target).detach().item()
-            else:
-                metric_value = metric_fn(predictions[metric_dict["prediction"].lower()]).detach().item()
-                
-            # Get metric name
-            metric_name = getattr(metric_fn, "name", type(metric_fn).__name__.split(".")[-1])
-            
-            # Log the metric
-            self.log(
-                f"{mode}/{metric_name}_{metric_dict['prediction']}",
-                metric_value,
-                on_step=False,
-                on_epoch=True,
-                sync_dist=self._use_sync_dist(),
-            )
+            value = self._criterion_value(batch, predictions, metric_dict, loss=False)
+            self._epoch_metric(self._criterion_key(mode, "metric", metric_dict), value.detach().item(), row_metrics)
 
     def configure_optimizers(self) -> tuple[list[optim.Optimizer], list[Dict]]:
         """
@@ -612,18 +774,29 @@ class Model(pl.LightningModule):
         mode : str
             Current mode ('validation' or 'test')
         """
+        reference = getattr(self.output_module, "overlap_reference", None)
+
+        def combine(kind, field):
+            arrays = []
+            for step in step_outputs:
+                array = step[kind][field]
+                if reference is not None:
+                    scale = reference.objective_scale(step["reference_unit"])
+                    array = _in_objective_unit(array, field, scale)
+                arrays.append(array)
+            return np.concatenate(arrays)
+
         for loss_dict in self.losses:
             if "target" in loss_dict:
-                pred_key = loss_dict["prediction"]
-                target_key = loss_dict["target"]
+                pred_key, target_key = self._export_fields(loss_dict)
                 
                 # Skip if this prediction or target isn't in the outputs
                 if not all(pred_key in out['pred'] and target_key in out['target'] for out in step_outputs):
                     continue
                 
                 # Concatenate predictions and targets from all batches
-                pred = np.concatenate([out['pred'][pred_key] for out in step_outputs])
-                target = np.concatenate([out['target'][target_key] for out in step_outputs])
+                pred = combine('pred', pred_key)
+                target = combine('target', target_key)
                 
                 # Prepare data for plotting
                 plot_pred, plot_target = self._prepare_data_for_scatter_plot(pred, target)
@@ -646,19 +819,39 @@ class Model(pl.LightningModule):
         log_dir : str
             Directory to save the arrays
         """
-        for loss_dict in self.losses:
-            if "target" in loss_dict:
-                pred_key = loss_dict["prediction"]
-                target_key = loss_dict["target"]
-                
-                # Skip if this prediction or target isn't in the outputs
-                if not all(pred_key in out['pred'] and target_key in out['target'] for out in test_outputs):
-                    continue
-                
-                # Concatenate predictions and targets from all batches
-                pred = np.concatenate([out['pred'][pred_key] for out in test_outputs])
-                target = np.concatenate([out['target'][target_key] for out in test_outputs])
-                
-                # Save to disk
-                np.save(os.path.join(log_dir, f'prediction_{pred_key}.npy'), pred)
-                np.save(os.path.join(log_dir, f'target_{target_key}.npy'), target)
+        reference = getattr(self.output_module, "overlap_reference", None)
+        with staged_test_export(Path(log_dir), reference=reference is not None) as stage:
+            def save(filename, values):
+                with (stage / filename).open("xb") as stream:
+                    np.save(stream, values)
+
+            first = test_outputs[0]
+            if "reference_unit" in first:
+                # All crystals in a step share a unit. Different steps may not.
+                rows, units = [], []
+                for step in test_outputs:
+                    counts = step.get("hamiltonian_rows", [len(step["pred"].get("hamiltonian", ()))])
+                    rows.extend(counts)
+                    units.extend([step["reference_unit"]] * len(counts))
+                metadata = dict(reference_unit=units, residual_unit=reference.residual_unit)
+                if "hamiltonian" in first["pred"]:
+                    metadata["hamiltonian_offsets"] = np.cumsum([0] + rows, dtype=np.int64)
+                with (stage / "reference_units.npz").open("xb") as stream:
+                    np.savez(stream, **metadata)
+
+            if "band_rows" in first:
+                rows = [step["band_rows"] for step in test_outputs]
+                save("prediction_band_offsets.npy", np.cumsum([0] + rows, dtype=np.int64))
+                save("prediction_k_vecs.npy", np.stack([step["k_vecs"] for step in test_outputs]))
+
+            for field, prefix in (("pred", "prediction"), ("target", "target")):
+                for name in first[field] or {}:
+                    if all(name in step[field] for step in test_outputs):
+                        values = np.concatenate([step[field][name] for step in test_outputs])
+                        save(f"{prefix}_{name}.npy", values)
+
+            if self.post_processing is not None and first["target"] is not None:
+                values = [step["processed_values"]["epc_mat"] for step in test_outputs
+                          if step.get("processed_values") is not None]
+                if values:
+                    save("processed_values_epc_mat.npy", np.concatenate(values))

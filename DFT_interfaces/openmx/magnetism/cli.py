@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import sys
 from copy import deepcopy
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import numpy as np
 from ase.io import read as read_ase
@@ -187,7 +188,10 @@ def _select_best_file(directory: Path, suffix: str, root_name: str, *, exclude_n
     return max(candidates, key=score)
 
 
-def _resolve_graph_file(root: Path, config, config_key: str, suffix: str, *, exclude_names=None):
+def _resolve_graph_file(
+    root: Path, config, config_key: str, suffix: str, *, exclude_names=None, optional_explicit=False,
+):
+    """For optional explicit inputs, skip discovery and allow the file to be absent."""
     graph_data = config.get("graph_data", {})
     explicit_name = graph_data.get(config_key)
     if explicit_name is not None:
@@ -195,8 +199,12 @@ def _resolve_graph_file(root: Path, config, config_key: str, suffix: str, *, exc
             raise ConfigError(f"graph_data.{config_key} must be a non-empty filename.")
         candidate = root / explicit_name
         if not candidate.is_file():
+            if optional_explicit:
+                return None
             raise ConfigError(f"Configured graph_data.{config_key} file not found: '{candidate}'.")
         return candidate
+    if optional_explicit:
+        return None
     return _select_best_file(root, suffix, root.name, exclude_names=exclude_names)
 
 
@@ -215,26 +223,73 @@ def _max_scf_iterations(config):
     return value
 
 
-def _pack_graph_for_root(root: Path, config, mode: str, read_openmx, nao_max: int):
+def _reference_options(config, mode):
+    settings = config.get("graph_data", {})
+    independent = settings.get("independent_reference", False)
+    reference_only = settings.get("reference_only", False)
+    if not isinstance(independent, bool) or not isinstance(reference_only, bool):
+        raise ConfigError("graph_data.independent_reference and reference_only must be booleans.")
+    if reference_only and not independent:
+        raise ConfigError("graph_data.reference_only requires independent_reference.")
+    if independent and mode != "collinear":
+        raise ConfigError("graph_data.independent_reference requires --mode collinear.")
+    if independent and not settings.get("h0_scfout_file_name"):
+        raise ConfigError("Independent reference requires graph_data.h0_scfout_file_name.")
+    return independent, reference_only
+
+
+def _read_fresh(read_openmx, path):
+    # The native reader can exit successfully without writing HS.json. A fresh
+    # directory prevents a stale result (including the SCF target) being used.
+    with TemporaryDirectory(prefix="read_openmx-") as work:
+        payload = run_read_openmx(Path(read_openmx).resolve(), path.resolve(), Path(work))
+    if "cell" not in payload:
+        raise ConfigError(
+            f"Missing cell in HS.json for '{path}'. Rebuild read_openmx to verify the lattice in Bohr."
+        )
+    return payload
+
+
+def _pack_graph_for_root(root: Path, config, mode: str, read_openmx, nao_max: int, *, dry_run=False):
+    independent, reference_only = _reference_options(config, mode)
     dat_file = _resolve_graph_file(root, config, "dat_file_name", ".dat")
-    std_file = _resolve_graph_file(root, config, "std_file_name", ".std")
-    scfout_file = _resolve_graph_file(
-        root, config, "scfout_file_name", ".scfout", exclude_names={"overlap.scfout"}
-    )
     h0_scfout_file = _resolve_graph_file(root, config, "h0_scfout_file_name", ".scfout") \
         if config.get("graph_data", {}).get("h0_scfout_file_name") is not None else None
 
     dat_text = dat_file.read_text(encoding="utf-8")
-    std_text = std_file.read_text(encoding="utf-8")
-    max_scf = parse_scf_iterations(std_text)
-    parse_energy(std_text)
-    threshold = _max_scf_iterations(config)
-    if threshold is not None and should_skip_scf(max_scf, threshold):
-        raise ConfigError(
-            f"SCF iterations {max_scf} exceed graph_data.max_scf_iterations={threshold}."
-        )
+    std_text = None
+    # Inference can reuse a training config. Check the identity of an explicitly
+    # named target if present, without discovering or reading any SCF labels.
+    excluded = {"overlap.scfout"}
+    if independent:
+        excluded.add(h0_scfout_file.name)
+    scfout_file = _resolve_graph_file(
+        root, config, "scfout_file_name", ".scfout", exclude_names=excluded,
+        optional_explicit=reference_only,
+    )
+    if independent and scfout_file is not None and h0_scfout_file.samefile(scfout_file):
+        raise ConfigError("Independent H0 and SCF target must be different files.")
+    if not reference_only:
+        std_file = _resolve_graph_file(root, config, "std_file_name", ".std")
+        std_text = std_file.read_text(encoding="utf-8")
+        max_scf = parse_scf_iterations(std_text)
+        parse_energy(std_text)
+        threshold = _max_scf_iterations(config)
+        if threshold is not None and should_skip_scf(max_scf, threshold):
+            raise ConfigError(
+                f"SCF iterations {max_scf} exceed graph_data.max_scf_iterations={threshold}."
+            )
     species, _, _, _ = _parse_dat_text(dat_text)
     species_settings = resolve_species_settings(species, config.get("species"), nao_max=nao_max)
+    if dry_run:
+        return root
+    if independent:
+        return build_collinear_graph(
+            dat_text, std_text, None if reference_only else _read_fresh(read_openmx, scfout_file),
+            species_settings, nao_max, h0_payload=_read_fresh(read_openmx, h0_scfout_file),
+            independent_reference=True, reference_only=reference_only,
+        )
+
     hs_payload = run_read_openmx(read_openmx, scfout_file, root)
     h0_payload = run_read_openmx(read_openmx, h0_scfout_file, root) if h0_scfout_file else None
 
@@ -399,34 +454,6 @@ def _preflight_make_xsf_spin(input_path, config):
     magnetic_vectors = generate_spin_vectors(len(atoms), workflow)
     build_xsf_text(atoms, magnetic_vectors)
     return atoms
-
-
-def _preflight_pack_graph_root(root, config, mode, read_openmx, nao_max):
-    dat_file = _resolve_graph_file(root, config, "dat_file_name", ".dat")
-    std_file = _resolve_graph_file(root, config, "std_file_name", ".std")
-    _resolve_graph_file(root, config, "scfout_file_name", ".scfout", exclude_names={"overlap.scfout"})
-    if config.get("graph_data", {}).get("h0_scfout_file_name") is not None:
-        _resolve_graph_file(root, config, "h0_scfout_file_name", ".scfout")
-
-    dat_text = dat_file.read_text(encoding="utf-8")
-    std_text = std_file.read_text(encoding="utf-8")
-    max_scf = parse_scf_iterations(std_text)
-    parse_energy(std_text)
-    threshold = _max_scf_iterations(config)
-    if threshold is not None and should_skip_scf(max_scf, threshold):
-        raise ConfigError(
-            f"SCF iterations {max_scf} exceed graph_data.max_scf_iterations={threshold}."
-        )
-    species, _, _, _ = _parse_dat_text(dat_text)
-    resolve_species_settings(species, config.get("species"), nao_max=nao_max)
-
-    try:
-        out_file = _resolve_graph_file(root, config, "out_file_name", ".out")
-        parse_mulliken_spins(out_file.read_text(encoding="utf-8"), len(species), mode=mode)
-    except ConfigError:
-        pass
-
-    return root
 
 
 def _config_dry_run_enabled(config):
@@ -626,6 +653,7 @@ def command_make_xsf_spin(args):
 def command_pack_graph_data(args):
     """Run OpenMX output packaging to graph_data.npz."""
     config = _load_merged_config(args)
+    _reference_options(config, args.mode)
     patterns = config.get("inputs", {}).get("patterns")
     output_dir = config.get("outputs", {}).get("directory")
     if not patterns:
@@ -645,7 +673,7 @@ def command_pack_graph_data(args):
             "pack-graph-data",
             plans,
             workers,
-            lambda item: _preflight_pack_graph_root(item[0], config, args.mode, read_openmx, nao_max),
+            lambda item: _pack_graph_for_root(item[0], config, args.mode, read_openmx, nao_max, dry_run=True),
             skip_errors=skip_errors,
             empty_message="No valid graph data could be packaged.",
         )

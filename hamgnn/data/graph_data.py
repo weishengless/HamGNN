@@ -7,8 +7,11 @@ Provides :class:`LMDBGraphDataset`, graph collation, train/val/test splits, and
 loaders built on PyTorch Geometric :class:`~torch_geometric.data.Data`.
 """
 
+from contextlib import closing, contextmanager
+from copy import copy
+
 import lightning.pytorch as pl
-from torch_geometric.data import Data
+from torch_geometric.data import Batch, Data
 from torch_geometric.loader import DataLoader
 from typing import Union, Callable, Optional, List
 import numpy as np
@@ -21,6 +24,9 @@ import math
 from tqdm import tqdm
 from collections import OrderedDict
 
+from ..utils.reference_layout import derivative_rows
+
+
 class LMDBGraphDataset(Dataset):
     """
     LMDB graph data loader based on regular Dataset implementation
@@ -29,6 +35,7 @@ class LMDBGraphDataset(Dataset):
                  transform: Callable = None, preload: int = 0, cache_size: int = 0):
         super(LMDBGraphDataset, self).__init__()
         self.lmdb_path = lmdb_path
+        self._close_after_read = False
         self.transform = transform
         self.preload = preload
         self.cache_size = max(int(cache_size), 0)
@@ -90,12 +97,15 @@ class LMDBGraphDataset(Dataset):
             self.env = lmdb.open(self.lmdb_path, readonly=True, lock=False,
                                  readahead=False, meminit=False)
 
-        # Load from LMDB
-        with self.env.begin() as txn:
-            data_bytes = txn.get(f'graph_{real_idx}'.encode())
-            if data_bytes is None:
-                raise IndexError(f"Index {real_idx} out of bounds for LMDB dataset")
-            data = pickle.loads(data_bytes)
+        try:
+            with self.env.begin() as txn:
+                data_bytes = txn.get(f'graph_{real_idx}'.encode())
+        finally:
+            if self._close_after_read:
+                self.close()
+        if data_bytes is None:
+            raise IndexError(f"Index {real_idx} out of bounds for LMDB dataset")
+        data = pickle.loads(data_bytes)
 
         # Apply transformation
         if self.transform is not None:
@@ -110,10 +120,13 @@ class LMDBGraphDataset(Dataset):
 
         return data
     
-    def __del__(self):
-        # Ensure environment is closed
-        if self.env is not None:
+    def close(self):
+        if getattr(self, "env", None) is not None:
             self.env.close()
+            self.env = None
+
+    def __del__(self):
+        self.close()
 
 class NPZGraphDataset(Dataset):
     """
@@ -168,29 +181,17 @@ class NPZGraphDataset(Dataset):
                 self.preloaded_data[idx] = data
     
     def _process_graph(self, data):
-        """Process the graph data to ensure consistent format"""
-        # If the data is already a torch_geometric.data.Data object, return it directly
-        if isinstance(data, Data):
-            # Keep transforms and cache entries from mutating the NPZ backing
-            # list when a graph is read again after LRU eviction.
-            return data.clone()
-        
-        # If the data is a dictionary, attempt to convert it to a Data object
+        """Decode a graph without exposing NPZ storage to in-place transforms."""
         if isinstance(data, dict) and 'edge_index' in data:
-            # Convert a NumPy array to a PyTorch tensor
-            processed_data = {}
-            for key, value in data.items():
-                if isinstance(value, np.ndarray):
-                    processed_data[key] = torch.from_numpy(value)
-                else:
-                    processed_data[key] = value
-            
-            # Create a Data object
-            return Data(**processed_data)
-            
-        # Return as is when conversion is not possible
-        return data
-    
+            data = Data(**{
+                key: torch.from_numpy(value) if isinstance(value, np.ndarray) else value
+                for key, value in data.items()
+            })
+
+        # Both existing tensors and from_numpy views alias the source record.
+        # Clone once per cache miss or preload, before applying any transform.
+        return data.clone() if isinstance(data, Data) else data
+
     def __len__(self):
         return len(self.indices)
     
@@ -228,6 +229,111 @@ class NPZGraphDataset(Dataset):
 
         return data
 
+def _validated_split_indices(splits, dataset_length, *, reference_enabled=False):
+    """Reject invalid rows and split overlap before preloading any graphs."""
+    seen = set()
+    result = []
+    for key in ("train_idx", "val_idx", "test_idx"):
+        if key not in splits:
+            raise ValueError(f"split file is missing {key}")
+        indices = np.asarray(splits[key])
+        # Older save_split files store empty Python lists as float64 arrays.
+        if indices.ndim != 1 or (indices.dtype.kind not in "iu" and
+                                 not (indices.size == 0 and indices.dtype.kind == "f")):
+            raise ValueError(f"{key} must be a one-dimensional integer array")
+        if np.any(indices < 0) or np.any(indices >= dataset_length):
+            raise ValueError(f"{key} entries must satisfy 0 <= index < {dataset_length}")
+        rows = indices.tolist()
+        unique = set(rows)
+        # Legacy training may oversample. Reference statistics count each
+        # training structure once, and held-out rows must always be unique.
+        if (key != "train_idx" or reference_enabled) and len(unique) != len(rows):
+            raise ValueError(f"{key} contains duplicate indices")
+        if not seen.isdisjoint(unique):
+            raise ValueError("train, validation and test indices must be disjoint")
+        seen.update(unique)
+        result.append(rows)
+    return tuple(result)
+
+
+def collate_reference_graphs(graphs):
+    """Resolve each crystal's overlap before PyG takes keys from the first graph."""
+    physical = any("Son" in graph for graph in graphs)
+    derivatives = "dSon" in graphs[0]
+    prepared = []
+    for graph in graphs:
+        if ("Son" in graph) != ("Soff" in graph):
+            raise ValueError("supply both Son and Soff per crystal, or neither")
+        if ("dSon" in graph) != derivatives or ("dSoff" in graph) != derivatives:
+            raise ValueError("supply both dSon and dSoff for all crystals in a batch, or neither")
+
+        # Only add the fallback to a mixed batch. Keep the original records
+        # untouched, including preloaded graphs and views in the dataset cache.
+        data = copy(graph)
+        if physical and "Son" not in data:
+            if "Sgon" not in data or "Sgoff" not in data:
+                raise ValueError("missing Sgon or Sgoff for the overlap fallback")
+            data.Son, data.Soff = data.Sgon, data.Sgoff
+        # Both supported single-channel layouts must concatenate along rows.
+        for key in ("Son", "Soff", "Sgon", "Sgoff"):
+            block = getattr(data, key, None)
+            if torch.is_tensor(block) and block.ndim == 3 and block.size(1) == 1:
+                data[key] = block[:, 0]
+
+        # PyG chooses its concatenation rules from the first graph. Keep one
+        # integer count per crystal and Cartesian components on the last axis.
+        if "node_counts" in data:
+            count = data.node_counts
+            if torch.is_tensor(count) and count.shape in ((), (1,)):
+                count = count.item()
+            if (isinstance(count, bool) or not isinstance(count, (int, np.integer))
+                    or count != len(data.z)):
+                raise ValueError("node_counts must match the number of atoms in each graph")
+            data.node_counts = torch.tensor([int(count)], dtype=torch.long, device=data.z.device)
+        if derivatives:
+            d = data.reference_orbitals.size(1)
+            for key, rows in (("dSon", len(data.z)), ("dSoff", data.edge_index.size(1))):
+                data[key] = derivative_rows(data[key], key, rows, d)
+        prepared.append(data)
+
+    # PyG workers preallocate shared output using the first graph's dtype.
+    # Include spin inputs: rounding spin_length can flip the magnetic atom mask.
+    for key in ("Son", "Soff", "Sgon", "Sgoff", "dSon", "dSoff", "Hon0", "Hoff0", "Hon", "Hoff",
+                "spin_length", "spin_vec"):
+        blocks = [data[key] for data in prepared if key in data]
+        if not blocks:
+            continue
+        if len(blocks) != len(prepared):
+            raise ValueError(f"provide {key} for all crystals in a batch or none")
+        if key in ("spin_length", "spin_vec"):
+            # Custom graphs may store collinear directions or moments as integers.
+            if any(not torch.is_tensor(x) or x.is_complex() for x in blocks):
+                raise ValueError(f"{key} must contain real-valued tensors")
+        elif any(not torch.is_tensor(x) or not x.is_floating_point() for x in blocks):
+            raise ValueError(f"{key} must contain floating-point blocks")
+        dtype = blocks[0].dtype
+        for block in blocks[1:]:
+            dtype = torch.promote_types(dtype, block.dtype)
+        for data, block in zip(prepared, blocks):
+            if block.dtype != dtype:
+                data[key] = block.to(dtype)
+    return Batch.from_data_list(prepared)
+
+
+class _IndexedEvaluationGraphs(Dataset):
+    """Mark the original row before Lightning distributes and pads the split."""
+    def __init__(self, graphs):
+        self.graphs = graphs
+
+    def __len__(self):
+        return len(self.graphs)
+
+    def __getitem__(self, index):
+        data = copy(self.graphs[index])
+        data.hamgnn_export_row = index
+        return data
+
+
 class graph_data_module(pl.LightningDataModule):
     """
     Data module for efficiently handling large-scale graph data
@@ -248,7 +354,8 @@ class graph_data_module(pl.LightningDataModule):
                  persistent_workers: bool = True,
                  preload: int = 0,
                  test_mode: bool = False,
-                 data_format: str = 'auto'):
+                 data_format: str = 'auto',
+                 reference_enabled: bool = False):
         super(graph_data_module, self).__init__()
         self.dataset_input = dataset
         self.train_ratio = train_ratio
@@ -266,6 +373,14 @@ class graph_data_module(pl.LightningDataModule):
         self.preload = preload
         self.test_mode = test_mode
         self.data_format = data_format
+        self.reference_enabled = reference_enabled
+
+    def _uses_reference(self):
+        # The CLI knows this before attaching a trainer. Custom Lightning
+        # callers may only expose the option through the attached head.
+        trainer = getattr(self, "trainer", None)
+        output = getattr(getattr(trainer, "lightning_module", None), "output_module", None)
+        return self.reference_enabled or getattr(output, "overlap_reference", None) is not None
         
     def prepare_data(self):
         """Prepare data - Verify the accessibility of the validation dataset"""
@@ -413,10 +528,13 @@ class graph_data_module(pl.LightningDataModule):
             # Load or create dataset splits
             if self.split_file is not None and os.path.exists(self.split_file):
                 print(f"Load the split index from {self.split_file}")
-                split_data = np.load(self.split_file)
-                train_indices = split_data["train_idx"].tolist()
-                val_indices = split_data["val_idx"].tolist()
-                test_indices = split_data["test_idx"].tolist()
+                split_data = np.load(self.split_file, allow_pickle=False)
+                if not isinstance(split_data, np.lib.npyio.NpzFile):
+                    raise ValueError("split file must be a .npz archive")
+                with split_data:
+                    train_indices, val_indices, test_indices = _validated_split_indices(
+                        split_data, dataset_length, reference_enabled=self._uses_reference()
+                    )
             else:
                 print("Create a new dataset split")
                 # Create a random index
@@ -440,58 +558,55 @@ class graph_data_module(pl.LightningDataModule):
                     
                     print(f"The split index has been saved to {self.split_file}")
 
-            # Create an appropriate type of dataset
-            if stage == 'fit' or stage is None:
-                if use_lmdb:
-                    # Processing LMDB with LMDBGraphDataset
-                    
-                    print("Create training and validation datasets from LMDB")
-                    self.train_data = LMDBGraphDataset(
-                        self.dataset_input, indices=train_indices, 
-                        transform=self.transform, preload=self.preload,
-                        cache_size=self.cache_size
-                    )
-                    self.val_data = LMDBGraphDataset(
-                        self.dataset_input, indices=val_indices, 
-                        transform=self.transform, preload=self.preload,
-                        cache_size=self.cache_size
-                    )
-                elif use_npz:
-                    # Processing NPZ files using NPZGraphDataset
-                    
-                    print("Create training and validation datasets from NPZ")
-                    self.train_data = NPZGraphDataset(
-                        self.dataset_input, indices=train_indices, 
-                        transform=self.transform, preload=self.preload,
-                        cache_size=self.cache_size
-                    )
-                    self.val_data = NPZGraphDataset(
-                        self.dataset_input, indices=val_indices, 
-                        transform=self.transform, preload=self.preload,
-                        cache_size=self.cache_size
-                    )
-                else:
-                    # Using Subset to Process Regular Lists
-                    self.train_data = Subset(self.dataset, indices=train_indices)
-                    self.val_data = Subset(self.dataset, indices=val_indices)
+            def partition(indices):
+                if not (use_lmdb or use_npz):
+                    return Subset(self.dataset, indices=indices)
+                dataset = LMDBGraphDataset if use_lmdb else NPZGraphDataset
+                return dataset(self.dataset_input, indices=indices, transform=self.transform,
+                               preload=self.preload, cache_size=self.cache_size)
 
-            if stage == 'test' or stage is None:
-                if use_lmdb:
-                    print("Create a test dataset from LMDB")
-                    self.test_data = LMDBGraphDataset(
-                        self.dataset_input, indices=test_indices, 
-                        transform=self.transform, preload=self.preload,
-                        cache_size=self.cache_size
-                    )
-                elif use_npz:
-                    print("Create a test dataset from NPZ")
-                    self.test_data = NPZGraphDataset(
-                        self.dataset_input, indices=test_indices, 
-                        transform=self.transform, preload=self.preload,
-                        cache_size=self.cache_size
-                    )
-                else:
-                    self.test_data = Subset(self.dataset, indices=test_indices)
+            if stage in ("fit", None):
+                self.train_data = partition(train_indices)
+            if stage in ("fit", "validate", None):
+                self.val_data = partition(val_indices)
+            if stage in ("test", None):
+                self.test_data = partition(test_indices)
+
+    @contextmanager
+    def reference_train_data(self):
+        """Read the unsampled training split without leaving LMDB open before workers start."""
+        train = self.train_data
+        if hasattr(train, "indices"):
+            # A custom loop may request a reference scan after legacy setup.
+            unique = set(train.indices)
+            if len(unique) != len(train.indices):
+                raise ValueError("train_idx contains duplicate indices")
+            if not unique.isdisjoint(getattr(self.val_data, "indices", ())):
+                raise ValueError("overlap_reference requires disjoint train and validation indices")
+        if not isinstance(train, LMDBGraphDataset):
+            yield train
+            return
+
+        # LMDB permits one open environment per path per process. With no
+        # workers, validation and training read that same path in this process.
+        for split in (train, self.val_data):
+            split.close()
+            split._close_after_read = self.num_workers == 0
+
+        # Reuse the original indices, transform and preloaded graphs. Keep the
+        # scan's lazy connection and cache separate from the loader datasets.
+        with closing(copy(train)) as view:
+            view._close_after_read = False
+            view.cache_size = 0
+            view.runtime_cache = OrderedDict()
+            yield view
+
+    def teardown(self, stage=None):
+        """Release main-process LMDB readers before another stage opens the same path."""
+        for name in ("train_data", "val_data", "test_data"):
+            split = getattr(self, name, None)
+            if isinstance(split, LMDBGraphDataset):
+                split.close()
 
     def train_dataloader(self):
         loader_kwargs = {
@@ -507,40 +622,33 @@ class graph_data_module(pl.LightningDataModule):
             'persistent_workers': self.persistent_workers if self.num_workers > 0 else False
         })
         
-        return DataLoader(self.train_data, **loader_kwargs)
+        return self._graph_loader(self.train_data, **loader_kwargs)
     
     def val_dataloader(self):
-        loader_kwargs = {
-            'batch_size': self.val_batch_size,
-            'pin_memory': True,
-            'shuffle': False,
-        }
-        
-        # Add data loading performance related parameters
-        loader_kwargs.update({
-            'num_workers': self.num_workers,
-            'prefetch_factor': self.prefetch_factor if self.num_workers > 0 else None,
-            'persistent_workers': self.persistent_workers if self.num_workers > 0 else False
-        })
-        
-        return DataLoader(self.val_data, **loader_kwargs)
-    
+        return self._evaluation_dataloader(self.val_data, self.val_batch_size)
+
     def test_dataloader(self):
-        loader_kwargs = {
-            'batch_size': self.test_batch_size,
-            'pin_memory': True,
-            'shuffle': False,
-        }
-        
-        # Add data loading performance related parameters
-        loader_kwargs.update({
-            'num_workers': self.num_workers,
-            'prefetch_factor': self.prefetch_factor if self.num_workers > 0 else None,
-            'persistent_workers': self.persistent_workers if self.num_workers > 0 else False
-        })
-        
-        return DataLoader(self.test_data, **loader_kwargs)
-        
+        return self._evaluation_dataloader(self.test_data, self.test_batch_size)
+
+    def _evaluation_dataloader(self, dataset, batch_size):
+        if self._uses_reference():
+            # Give each crystal one vote, keeping both spin spectra together.
+            batch_size = 1
+            if getattr(getattr(self, "trainer", None), "world_size", 1) > 1:
+                dataset = _IndexedEvaluationGraphs(dataset)
+        return self._graph_loader(
+            dataset, batch_size=batch_size, pin_memory=True, shuffle=False,
+            num_workers=self.num_workers,
+            prefetch_factor=self.prefetch_factor if self.num_workers > 0 else None,
+            persistent_workers=self.persistent_workers if self.num_workers > 0 else False,
+        )
+
+    def _graph_loader(self, dataset, **kwargs):
+        if self._uses_reference():
+            # PyG's DataLoader discards a custom collate_fn.
+            return torch.utils.data.DataLoader(dataset, collate_fn=collate_reference_graphs, **kwargs)
+        return DataLoader(dataset, **kwargs)
+
     def save_split(self, split_file):
         """
         Save current dataset split to file

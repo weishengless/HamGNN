@@ -40,6 +40,19 @@ class RMSELoss(nn.Module):
     def forward(self, pred, target):
         return torch.sqrt(self.mse(pred, target))
 
+def validate_reference_objectives(*groups):
+    """Complex eigenvectors have independent phases and arbitrary degenerate bases."""
+    for specs in groups:
+        for spec in specs or ():
+            if any(str(spec.get(key, "")).lower() == "wavefunction"
+                   for key in ("prediction", "target")):
+                raise ValueError(
+                    "overlap_reference does not support wavefunction losses or metrics. "
+                    "Complex eigenvectors are phase dependent. Use hamiltonian, "
+                    "band_energy or band_gap for supervision."
+                )
+
+
 def parse_metric_func(losses_list: Union[list, tuple] = None):
     for loss_dict in losses_list:
         if loss_dict['metric'].lower() == 'mse':

@@ -21,7 +21,17 @@ void free_scfout();
 #define FREAD(POINTER, SIZE, NUMBER, FILE_POINTER)      \
 	do                                                  \
 	{                                                   \
-		fread(POINTER, SIZE, NUMBER, FILE_POINTER);     \
+		size_t count = (size_t)(NUMBER);                \
+		size_t got = fread(POINTER, SIZE, count, FILE_POINTER); \
+		if (got != count)                               \
+		{                                               \
+			if (required || ferror(FILE_POINTER))        \
+			{                                           \
+				fprintf(stderr, "Short read in SCFOUT at %s\n", #POINTER); \
+				exit(EXIT_FAILURE);                     \
+			}                                           \
+			memset((POINTER) + got, 0, (count - got) * (SIZE)); \
+		}                                               \
 		if (conversionSwitch)                           \
 		{                                               \
 			int dATA;                                   \
@@ -52,7 +62,7 @@ void read_scfout(char *argv[])
 	/* Added by N. Yamaguchi ***/
 	/* Modified by N. Yamaguchi ***/
 
-	if ((fp = fopen(argv[1], "r")) != NULL)
+	if ((fp = fopen(argv[1], "rb")) != NULL)
 	{
 
 		setvbuf(fp, buf, _IOFBF, fp_bsize); /* setvbuf */
@@ -94,7 +104,9 @@ void Input(FILE *fp)
 	  version (added by N. Yamaguchi)
 	 ****************************************************/
 
-	fread(i_vec, sizeof(int), 6, fp);
+	int conversionSwitch = 0;
+	int required = 1;
+	FREAD(i_vec, sizeof(int), 6, fp);
 
 	/* Disabled by N. Yamaguchi
 	 * atomnum      = i_vec[0];
@@ -106,8 +118,7 @@ void Input(FILE *fp)
 	 */
 
 	/* Added by N. Yamaguchi ***/
-	int conversionSwitch;
-	if (i_vec[1] == 0 && i_vec[1] < 0 || i_vec[1] > (LATEST_VERSION) * 4 + 3)
+	if (i_vec[1] < 0 || i_vec[1] > (LATEST_VERSION) * 4 + 3)
 	{
 		conversionSwitch = 1;
 		int i;
@@ -122,16 +133,12 @@ void Input(FILE *fp)
 				out[j] = in[sizeof(int) - j - 1];
 			}
 		}
-		if (i_vec[1] == 0 && i_vec[1] < 0 || i_vec[1] > (LATEST_VERSION) * 4 + 3)
+		if (i_vec[1] < 0 || i_vec[1] > (LATEST_VERSION) * 4 + 3)
 		{
 			puts("Error: Mismatch of the endianness");
 			fflush(stdout);
 			exit(1);
 		}
-	}
-	else
-	{
-		conversionSwitch = 0;
 	}
 	/* ***/
 
@@ -170,9 +177,9 @@ void Input(FILE *fp)
 		if (myid == 0)
 		{
 			printf("The file format of the SCFOUT file:  %d\n", version);
-			printf("The vesion is not supported by the current read_scfout\n");
+			printf("The version is not supported by the current read_scfout\n");
 		}
-		exit(0);
+		exit(EXIT_FAILURE);
 	}
 
 	/*
@@ -687,6 +694,10 @@ void Input(FILE *fp)
 		}
 	}
 
+	/* Collinear files may end after S. Noncollinear packing consumes
+	   OLP_L, so both it and the preceding D_OLP must be complete. */
+	required = (SpinP_switch == 3);
+
 	// Added by Yang Zhong
 	// D_OLP
 	for (ct_AN = 1; ct_AN <= atomnum; ct_AN++)
@@ -723,6 +734,8 @@ void Input(FILE *fp)
 			}
 		}
 	}
+
+	required = 0;
 
 	/****************************************************
 			   Density matrix: DM and iDM
@@ -841,6 +854,15 @@ int main(int argc, char *argv[])
 		return 0;
 	}
 	fprintf(fp_json, "{\n");
+
+	/* Direct lattice in Bohr, including axes with no neighbor images. */
+	fprintf(fp_json, "\"cell\": [");
+	for (i = 1; i <= 3; i++)
+	{
+		fprintf(fp_json, "%s[%.17g,%.17g,%.17g]", i == 1 ? "" : ",",
+				tv[i][1], tv[i][2], tv[i][3]);
+	}
+	fprintf(fp_json, "],\n");
 
 	/*打印edge_index*/
 	fprintf(fp_json, "\"edge_index\": [[");
