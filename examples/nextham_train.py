@@ -227,7 +227,7 @@ def _mean(rows):
 
 
 @torch.no_grad()
-def validate(model, data, cfg, device, epoch, timer=None, phase="validation"):
+def validate(model, data, cfg, device, epoch, timer=None, phase="validation", *, report=_log):
     model.eval()
     timer = timer or StageTimer(device)
     rows = []
@@ -238,10 +238,10 @@ def validate(model, data, cfg, device, epoch, timer=None, phase="validation"):
         del item
         rows.append(metrics)
         if spectrum:
-            _log("spacing", epoch=epoch, index=index, kpoint=cfg.kpoint,
-                 occupied=cfg.occupied, **spectrum)
+            report("spacing", epoch=epoch, index=index, kpoint=cfg.kpoint,
+                   occupied=cfg.occupied, **spectrum)
     summary = _mean(rows)
-    _log("validation", epoch=epoch, structures=len(rows), **summary)
+    report("validation", epoch=epoch, structures=len(rows), **summary)
     return summary
 
 
@@ -257,16 +257,23 @@ def learning_rate(cfg, step, steps):
     return cfg.lr_floor + (cfg.lr - cfg.lr_floor) * factor
 
 
-def train_epoch(model, data, cfg, optimizer, device, epoch, timer=None):
-    model.train()
-    timer = timer or StageTimer(device)
+def _epoch_order(data, cfg, epoch):
+    """Return dataset indices and optional k-point draws in visit order."""
     rng = torch.Generator().manual_seed(cfg.seed + epoch)
-    order = torch.randperm(len(data.train_idx), generator=rng).tolist()
+    positions = torch.randperm(len(data.train_idx), generator=rng).tolist()
+    order = [data.train_idx[i] for i in positions]
     # One independent uniform draw per visit, after generating the same
     # permutation as the fixed-k run. Validation always uses cfg.kpoint.
     choices = None
     if cfg.train_kpoints is not None and any(cfg.weights.values()):
         choices = torch.randint(len(cfg.train_kpoints), (len(order),), generator=rng).tolist()
+    return order, choices
+
+
+def train_epoch(model, data, cfg, optimizer, device, epoch, timer=None, *, report=_log):
+    model.train()
+    timer = timer or StageTimer(device)
+    order, choices = _epoch_order(data, cfg, epoch)
     size = cfg.structures_per_step
     per_epoch = math.ceil(len(order) / size)
     rows = []
@@ -276,9 +283,9 @@ def train_epoch(model, data, cfg, optimizer, device, epoch, timer=None):
         optimizer.param_groups[0]["lr"] = lr
         optimizer.zero_grad(set_to_none=True)
         group = order[start:start + size]
-        for offset, pos in enumerate(group):
+        for offset, index in enumerate(group):
             with timer.measure("train.prepare"):
-                item = data.prepare(data.train_idx[pos], device)
+                item = data.prepare(index, device)
             point = None if choices is None else cfg.train_kpoints[choices[start + offset]]
             loss, metrics, _ = objective(model, item, cfg, timer=timer, kpoint=point)
             with timer.measure("train.backward"):
@@ -289,11 +296,11 @@ def train_epoch(model, data, cfg, optimizer, device, epoch, timer=None):
             norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1., error_if_nonfinite=True)
             optimizer.step()
         if choices is not None:
-            _log("sample", epoch=epoch, step=step + 1, indices=[data.train_idx[i] for i in group],
-                 kpoint_indices=choices[start:start + len(group)])
-        _log("update", epoch=epoch, step=step + 1, lr=lr, grad_norm=norm.item(),
-             structures=len(group), **_mean(rows[-len(group):]))
-    _log("training", epoch=epoch, structures=len(rows), **_mean(rows))
+            report("sample", epoch=epoch, step=step + 1, indices=group,
+                   kpoint_indices=choices[start:start + len(group)])
+        report("update", epoch=epoch, step=step + 1, lr=lr, grad_norm=norm.item(),
+               structures=len(group), **_mean(rows[-len(group):]))
+    report("training", epoch=epoch, structures=len(rows), **_mean(rows))
 
 
 def _save(path, **state):
@@ -332,13 +339,17 @@ def _prepare_device(device, seed):
     return device
 
 
-def _data_and_meta(cfg):
-    data = TrainingData(cfg.npz, cfg.split, radii=cfg.radii, moments=cfg.moments,
-                        cutoff=cfg.cutoff, width=cfg.width)
+def _config_dict(cfg):
     config = asdict(cfg)
     if cfg.train_kpoints is None:
         del config["train_kpoints"]  # preserve the stage 3 checkpoint schema
-    meta = dict(version=1, config=config, train=data.train_idx, val=data.val_idx,
+    return config
+
+
+def _data_and_meta(cfg):
+    data = TrainingData(cfg.npz, cfg.split, radii=cfg.radii, moments=cfg.moments,
+                        cutoff=cfg.cutoff, width=cfg.width)
+    meta = dict(version=1, config=_config_dict(cfg), train=data.train_idx, val=data.val_idx,
                 sources=data.source_signature(),
                 basis=data.basis_def, radii=data.radii, exchange_mode="periodic")
     return data, meta
