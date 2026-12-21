@@ -66,6 +66,12 @@ def _check(matrix, name, shape):
         raise ValueError(f"{name} must be finite and Hermitian")
 
 
+def _whiten(lower, matrix):
+    """Return L⁻¹ H L⁻† without forming an inverse."""
+    left = torch.linalg.solve_triangular(lower, matrix, upper=False)
+    return torch.linalg.solve_triangular(lower, left.mH, upper=False).mH
+
+
 def _error(basis, prediction, energies):
     # C† H_target C is diagonal. Only C and the eigenvalues need caching.
     error = basis.mH @ prediction @ basis
@@ -80,7 +86,7 @@ def _mean_square(blocks):
 
 
 class SubspaceReference:
-    """Cache a detached target basis for one structure and k point.
+    """Cache a detached target reference for one structure and k point.
 
     Supply [2,D,D] Hamiltonians in eV, spin up first, and the dimensionless
     physical [D,D] overlap in the same active orbital order. P contains the
@@ -89,13 +95,15 @@ class SubspaceReference:
     tolerance is in eV. The gap always uses `occupied`, independent of P.
     Optionally set `frontier=M` to supervise the M states on each side of
     this filling, widening both ends of the window to include complete ties.
+    For spectra alone, set `projections=False` to cache the shared Cholesky
+    factor and skip computing the two target eigenvector matrices.
     """
 
     @torch.inference_mode(False)
     @torch.no_grad()
     def __init__(self, target: Tensor, overlap: Tensor, *, occupied: int,
                  conduction: int = 0, degeneracy_tol: float = 1e-8,
-                 frontier: Optional[int] = None):
+                 frontier: Optional[int] = None, projections: bool = True):
         if not isinstance(overlap, Tensor) or overlap.ndim != 2:
             raise ValueError("overlap must be a shared [D,D] matrix")
         dim = overlap.size(0)
@@ -112,29 +120,44 @@ class SubspaceReference:
             raise ValueError("frontier must be a positive integer fitting both sides of occupied")
         if not 0 <= degeneracy_tol < math.inf:
             raise ValueError("degeneracy_tol must be finite and nonnegative")
+        if not isinstance(projections, bool):
+            raise ValueError("projections must be a boolean")
         self.occupied = occupied
         self.degeneracy_tol = degeneracy_tol
 
-        # S = L L†. Diagonalize L⁻¹ H L⁻†, then recover the S-orthonormal
-        # generalized eigenvectors C = L⁻† U without forming an inverse.
+        # S = L L†. Both paths diagonalize the same whitened Hamiltonians.
         dtype = torch.promote_types(target.dtype, overlap.dtype)
         lower, info = torch.linalg.cholesky_ex(overlap.to(dtype))
         if info.item():
             raise ValueError("physical overlap must be positive definite")
-        left = torch.linalg.solve_triangular(lower, target.to(dtype), upper=False)
-        white = torch.linalg.solve_triangular(lower, left.mH, upper=False).mH
-        self._energies, vectors = torch.linalg.eigh(white)
-        self._basis = torch.linalg.solve_triangular(lower.mH, vectors, upper=True)
+        white = _whiten(lower, target.to(dtype))
+        if projections:
+            self._energies, vectors = torch.linalg.eigh(white)
+            # Recover the S-orthonormal generalized eigenvectors C = L⁻† U.
+            self._basis = torch.linalg.solve_triangular(lower.mH, vectors, upper=True)
+        else:
+            self._energies = torch.linalg.eigvalsh(white)
+            self._basis = None
+            self._lower = lower
         self.target_spectrum, self.p_counts, self._window = _partition(
             self._energies, occupied, conduction, degeneracy_tol, frontier
         )
 
-    def _inputs(self, prediction):
-        _check(prediction, "prediction", self._basis.shape)
-        if prediction.device != self._basis.device:
+    @property
+    def target_energies(self) -> Tensor:
+        """Detached [2,D] target energies in eV, sorted within each spin."""
+        return self._energies
+
+    def _inputs(self, prediction, *, require_basis=True):
+        if require_basis and self._basis is None:
+            raise ValueError("set projections=True when preparing the subspace reference")
+        factor = self._basis if self._basis is not None else self._lower
+        dim = self._energies.size(1)
+        _check(prediction, "prediction", (2, dim, dim))
+        if prediction.device != factor.device:
             raise ValueError("prediction and reference must be on the same device")
-        dtype = torch.promote_types(prediction.dtype, self._basis.dtype)
-        return self._basis.to(dtype), prediction.to(dtype)
+        dtype = torch.promote_types(prediction.dtype, factor.dtype)
+        return factor.to(dtype), prediction.to(dtype)
 
     def losses(self, prediction: Tensor) -> dict[str, Tensor]:
         """Mean squared moduli of PP, QQ and PQ errors in eV².
@@ -154,16 +177,31 @@ class SubspaceReference:
         Use joint ranks occupied-M+1 through occupied+M (one-based), including
         any ties at the boundaries. The window is independent of `conduction`.
         """
+        basis, prediction = self._inputs(prediction)
         if self._window is None:
             raise ValueError("set frontier when preparing the subspace reference")
-        basis, prediction = self._inputs(prediction)
         blocks = [_error(c[:, span], h, e[span])
                   for c, h, e, span in zip(basis, prediction, self._energies, self._window)]
         return _mean_square(blocks)
 
+    def predicted_energies(self, prediction: Tensor) -> Tensor:
+        """Return [2,D] energies in eV, sorted per spin and differentiable in H."""
+        factor, prediction = self._inputs(prediction, require_basis=False)
+        if self._basis is None:
+            white = _whiten(factor, prediction)
+        else:
+            white = factor.mH @ prediction @ factor
+        return torch.linalg.eigvalsh(white)
+
+    @torch.no_grad()
+    def describe(self, energies: Tensor) -> JointSpectrum:
+        """Report spacing and spin occupation from [2,D] energies without a solve."""
+        if (not isinstance(energies, Tensor) or energies.shape != self._energies.shape
+                or not energies.is_floating_point() or not torch.isfinite(energies).all()):
+            raise ValueError("energies must be a finite real [2,D] tensor")
+        return _partition(energies, self.occupied, 0, self.degeneracy_tol)[0]
+
     @torch.no_grad()
     def spectrum(self, prediction: Tensor) -> JointSpectrum:
         """Opt-in predicted spacing and spin count at the same k and filling."""
-        basis, prediction = self._inputs(prediction)
-        energies = torch.linalg.eigvalsh(basis.mH @ prediction @ basis)
-        return _partition(energies, self.occupied, 0, self.degeneracy_tol)[0]
+        return self.describe(self.predicted_energies(prediction))

@@ -112,6 +112,91 @@ def test_cached_reference_no_training_eigensolves_and_complex_gradients(monkeypa
     assert torch.autograd.gradcheck(objective, pred, fast_mode=True)
 
 
+@pytest.mark.parametrize("phase", [1., 1j])
+@pytest.mark.parametrize("projections", [False, True])
+def test_generalized_energies_and_gradients(phase, projections):
+    dtype = torch.complex128 if phase == 1j else torch.double
+    lower = torch.tensor([[2, 0], [phase, 1.5]], dtype=dtype)
+
+    def hamiltonian(center, radius):
+        block = torch.tensor([[center, radius * phase],
+                              [radius * phase.conjugate(), center]], dtype=dtype)
+        return lower @ block @ lower.mH
+
+    target = torch.stack((hamiltonian(-1, 2), hamiltonian(1, 1))).requires_grad_()
+    pred = torch.stack((hamiltonian(1, 2), hamiltonian(1, 3))).requires_grad_()
+    overlap = (lower @ lower.mH).requires_grad_()
+    ref = SubspaceReference(target, overlap, occupied=2, conduction=1, projections=projections)
+    torch.testing.assert_close(ref.target_energies, torch.tensor([[-3., 1.], [0., 2.]], dtype=torch.double))
+    assert not ref.target_energies.requires_grad
+    assert ref.p_counts == (2, 1)
+    assert ref.target_spectrum == ref.describe(ref.target_energies)
+    energies = ref.predicted_energies(pred)
+    torch.testing.assert_close(energies, torch.tensor([[-1., 3.], [-2., 4.]], dtype=torch.double))
+    summary = ref.describe(energies)
+    assert summary.gap_ev == pytest.approx(4.)
+    assert summary.spin_up == 1
+    (energies - ref.target_energies).square().mean().backward()
+    assert pred.grad.isfinite().all() and pred.grad.abs().sum() > 0
+    assert target.grad is None and overlap.grad is None
+    assert torch.autograd.gradcheck(
+        lambda x: ref.predicted_energies((x + x.mH) / 2), pred, fast_mode=True
+    )
+
+
+@pytest.mark.parametrize("projections", [False, True])
+def test_energy_solve_counts_and_inference_cache(monkeypatch, projections):
+    target, pred, overlap = generalized()
+    pred.requires_grad_()
+    calls = []
+    eigvalsh = torch.linalg.eigvalsh
+
+    def recorded(matrix):
+        calls.append((matrix.shape, torch.is_grad_enabled()))
+        return eigvalsh(matrix)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("unexpected decomposition")
+
+    monkeypatch.setattr(torch.linalg, "eigvalsh", recorded)
+    if not projections:
+        monkeypatch.setattr(torch.linalg, "eigh", unexpected)
+    with torch.inference_mode():
+        ref = SubspaceReference(target.clone(), overlap.clone(), occupied=2, projections=projections)
+    assert calls == ([] if projections else [(target.shape, False)])
+    calls.clear()
+    monkeypatch.setattr(torch.linalg, "eigh", unexpected)
+    monkeypatch.setattr(torch.linalg, "cholesky_ex", unexpected)
+    energies = ref.predicted_energies(pred)
+    summary = ref.describe(energies)
+    energies.sum().backward()
+    assert pred.grad.isfinite().all()
+    assert calls == [(pred.shape, True)]
+    diagnostic = ref.spectrum(pred)
+    assert diagnostic.gap_ev == pytest.approx(summary.gap_ev, abs=1e-12)
+    assert diagnostic.spin_up_range == summary.spin_up_range
+    assert calls == [(pred.shape, True), (pred.shape, False)]
+    with torch.inference_mode():
+        assert ref.spectrum(pred) == diagnostic
+
+
+def test_spectra_only_preserve_ties_and_reject_projection_losses():
+    h = diagonal([-2, -1, -1 + 1e-9, 3], [-1, -1 + 3e-9, 2, 4])
+    s = torch.eye(4, dtype=h.dtype)
+    full = SubspaceReference(h, s, occupied=2)
+    ref = SubspaceReference(h, s, occupied=2, frontier=1, projections=False)
+    assert ref.p_counts == full.p_counts
+    assert ref.target_spectrum == full.target_spectrum
+    assert ref.describe(ref.target_energies).spin_up_range == (1, 2)
+    for loss in (ref.losses, ref.frontier_loss):
+        with pytest.raises(ValueError, match="projections=True"):
+            loss(h)
+    for invalid in (h, h.diagonal(dim1=-2, dim2=-1).to(torch.complex128),
+                    torch.full((2, 4), float("nan"))):
+        with pytest.raises(ValueError, match="energies"):
+            ref.describe(invalid)
+
+
 @pytest.mark.parametrize("conduction", [0, 2])
 def test_empty_spin_blocks_have_finite_zero_loss(conduction):
     h = diagonal([-3, -2], [1, 2])
@@ -126,6 +211,7 @@ def test_empty_spin_blocks_have_finite_zero_loss(conduction):
     dict(occupied=0), dict(occupied=4), dict(occupied=True), dict(occupied=1, conduction=-1),
     dict(occupied=3, conduction=2), dict(occupied=1, degeneracy_tol=float("nan")),
     dict(occupied=1, frontier=2), dict(occupied=3, frontier=2), dict(occupied=1, frontier=0),
+    dict(occupied=1, projections="false"),
 ])
 def test_invalid_partition(options):
     with pytest.raises(ValueError):

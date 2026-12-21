@@ -26,9 +26,12 @@ validate_every: 1
 # for the baseline. Set occupied to null to disable all spectral calculations.
 occupied: 864
 kpoint: [0., 0., 0.]
+# Optional uniform training draws, one point per structure and visit.
+# Keep commented out for fixed-Γ controls and stage 3 checkpoint evaluation.
+# train_kpoints: [[0., 0., 0.], [0.25, 0., 0.]]
 conduction: 0
 degeneracy_tol: 1.0e-8
 frontier: 8
-# First measure the matrix-only baseline. For a separate pilot change
-# frontier to 0.0001 below, keeping the top-level window size fixed.
+# For separate pilots set frontier to 0.0001 or add edges: 0.0001 in weights.
+# Keep the original weights mapping unchanged when resuming or evaluating.
 weights: {pp: 0., qq: 0., pq: 0., frontier: 0.}
