@@ -227,3 +227,59 @@ and validation at `kpoint`. Validation always uses `kpoint`, so changing
 the training list cannot turn this single-point diagnostic into a
 Brillouin-zone average. Verify the filling and the spin-count convention
 at every chosen point. These coordinates are illustrative.
+
+## Compare execution policies
+
+Use the benchmark to check one training structure before a longer run.
+Run from the same working directory as the pilot, with a trusted checkpoint
+and the matching inputs. Metadata follows the `--init-from` rules above.
+
+```bash
+python -m examples.nextham_benchmark --device cuda \
+    --config edges.yaml --checkpoint matrix.pt \
+    --grouped --orbital-maps --chunk-size 1024 --repeats 3 --alignment
+```
+
+Both the benchmark and `examples.nextham_train` accept these optional flags.
+With no flags the trainer uses the original operators and YAML chunk size.
+The benchmark requires at least one change to this policy.
+
+| Flag | Effect |
+| --- | --- |
+| `--grouped` | Group the attention tensor product and per-head projections by irrep, using the existing weights. |
+| `--orbital-maps` | Apply precomputed transforms for OpenMX H and W blocks and scalar J indices. |
+| `--chunk-size N` | Override the number of attention rows per chunk. Larger chunks can increase peak memory. Attention normalization still spans the full neighborhood. |
+| `--retain-activations` | Skip backward recomputation for chunked attention. This can cost substantial memory. Measure the default first. |
+
+These options leave the YAML, parameter keys and optimizer layout unchanged.
+The trainer records the execution choices in the checkpoint for reference.
+Pass the flags again to use them on resume, evaluation or initialization.
+To isolate the effect of grouping and maps, omit the chunk override.
+
+The benchmark defaults to the first training index. Use `--index` for
+another dataset index in `train_idx`. Both paths use the same prepared
+graph, fixed `kpoint` (even with `train_kpoints`) and model weights with
+TorchScript runtime optimization disabled. Each warm-up takes one fresh
+AdamW step at the initial scheduled learning rate, clips the gradient
+norm to 1 and restores the original parameters. No checkpoint is written.
+The `parity` event must pass all four checks before timing proceeds.
+
+| Error | Limit |
+| --- | --- |
+| Maximum absolute Hamiltonian difference | 5e-5 Ha |
+| Absolute loss difference divided by native loss | 1e-4 |
+| Relative L2 gradient difference before clipping, globally and for each of encoder, attention, trace and head | 1e-3 |
+| L2 difference between updates divided by the native update norm | 5e-3 |
+
+Each repetition times both policies and alternates which runs first.
+`native` and `candidate` report synchronized forward, objective, backward
+and clipping times, excluding setup, data loading, policy switches and
+optimizer updates. `peak_cuda_mib` is the maximum allocated CUDA memory
+during those steps, including resident tensors. `native_over_candidate`
+above 1 means a shorter candidate median on this structure.
+
+With nonzero spectral weights, `--alignment` adds an untimed candidate
+pass. It reports the ratio of the weighted spectral gradient norm to the
+matrix gradient norm and their cosine before clipping. A zero denominator
+gives `null`. These are local diagnostics at the starting weights. Check
+validation spin counts and signed margins separately over training.
