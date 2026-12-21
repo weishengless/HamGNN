@@ -39,6 +39,28 @@ def assemble_k(data, h: Tensor, kpoint) -> tuple[Tensor, Tensor]:
     image contributes separately, including nonzero translations of an atom
     onto itself. No eigensolve, alignment or additional taper is applied.
     """
+    return _assemble(data, (h,), kpoint, real_gamma=False)
+
+
+def assemble_pair(data, target: Tensor, prediction: Tensor, kpoint) -> tuple[Tensor, Tensor, Tensor]:
+    """Return target H(k), predicted H(k) and one physical S(k).
+
+    Both inputs follow the layout and units of assemble_k. Share the graph
+    checks, orbital indices and Bloch phases, keeping the two inputs separate.
+    Results are float64 at exactly [0, 0, 0] and complex128 elsewhere. A
+    differentiable kpoint always uses complex128 to retain phase derivatives.
+    """
+    return _assemble(data, (target, prediction), kpoint, real_gamma=True)
+
+
+def _accumulate(matrix, values, direct, reverse, weight):
+    values = values.to(matrix) if weight is None else values * weight
+    if reverse is not None:
+        matrix.index_add_(-1, reverse, values.conj())
+    matrix.index_add_(-1, direct, values)
+
+
+def _assemble(data, hamiltonians, kpoint, *, real_gamma):
     z = _tensor(data, "z")
     valid = _tensor(data, "reference_orbitals")
     if z.ndim != 1 or z.dtype != torch.long or not len(z) or (z < 1).any() or (z > 118).any():
@@ -56,37 +78,41 @@ def assemble_k(data, h: Tensor, kpoint) -> tuple[Tensor, Tensor]:
     scale = _EV[_graph_unit(data)]
     src, dst, reverse = _pairs(data, n, allow_half=False)
     e, nao = len(src), valid.size(1)
-    if (not isinstance(h, Tensor) or not h.is_floating_point()
-            or h.shape != (n + e, 2, nao**2)):
-        raise ValueError("expected real Hamiltonian h with shape [N+E,2,nao**2]")
+    for h in hamiltonians:
+        if (not isinstance(h, Tensor) or not h.is_floating_point()
+                or h.shape != (n + e, 2, nao**2)):
+            raise ValueError("expected real Hamiltonian h with shape [N+E,2,nao**2]")
     son = _overlap(data, "Son", n, nao**2)
     soff = _overlap(data, "Soff", e, nao**2)
-    if any(t.device != h.device for t in (valid, src, son, soff)):
+    device = hamiltonians[0].device
+    if any(t.device != device for t in (valid, src, son, soff, *hamiltonians)):
         raise ValueError("graph and Hamiltonian must be on the same device")
     if isinstance(kpoint, Tensor) and (kpoint.is_complex() or kpoint.dtype == torch.bool):
         raise ValueError("expected a real fractional kpoint")
-    k = torch.as_tensor(kpoint, dtype=torch.float64, device=h.device)
+    k = torch.as_tensor(kpoint, dtype=torch.float64, device=device)
     if k.shape != (3,) or not torch.isfinite(k).all():
         raise ValueError("expected one finite fractional kpoint of shape [3]")
-    phase = torch.exp(2j * torch.pi * (data.cell_shift.double() @ k))
+    gamma = real_gamma and not getattr(kpoint, "requires_grad", False) and not k.any()
+    dtype = torch.float64 if gamma else torch.complex128
+    phase = None if gamma else torch.exp(2j * torch.pi * (data.cell_shift.double() @ k))
 
     # Allocate just the physical matrices. Bound the temporary orbital masks
     # and gather indices independently of the total number of periodic images.
     dim = int(valid.sum())
     orbital = (valid.flatten().cumsum(0) - 1).view_as(valid)
-    hk = h.new_zeros((2, dim * dim), dtype=torch.complex128)
-    sk = h.new_zeros(dim * dim, dtype=torch.complex128)
-    atoms = torch.arange(n, device=h.device)
-    edges = torch.arange(e, device=h.device)
+    hks = [h.new_zeros((2, dim * dim), dtype=dtype) for h in hamiltonians]
+    sk = son.new_zeros(dim * dim, dtype=dtype)
+    atoms = torch.arange(n, device=device)
+    edges = torch.arange(e, device=device)
     forward = edges[edges < reverse]
     if len(forward) * 2 != e:
         raise ValueError("every periodic edge must have a distinct reverse")
     # Each reverse pair is read once and contributes to both matrix entries.
     # Move spin last so one gather backpropagates both directions and spins.
-    h_on, h_off = h.transpose(1, 2).split((n, e))
-    for blocks, overlap, name, left, right, inv, rows, phase_by_row in (
-        (h_on, son, "Son", atoms, atoms, atoms, atoms, None),
-        (h_off, soff, "Soff", src, dst, reverse, forward, phase),
+    h_on, h_off = zip(*(h.transpose(1, 2).split((n, e)) for h in hamiltonians))
+    for blocks, overlap, name, left, right, inv, rows, offsite in (
+        (h_on, son, "Son", atoms, atoms, atoms, atoms, False),
+        (h_off, soff, "Soff", src, dst, reverse, forward, True),
     ):
         for chunk in rows.split(1024):
             mask = valid[left[chunk], :, None] & valid[right[chunk], None, :]
@@ -94,14 +120,13 @@ def assemble_k(data, h: Tensor, kpoint) -> tuple[Tensor, Tensor]:
             row = chunk[row]
             pairs = torch.stack((row, inv[row]))
             slots = torch.stack((a * nao + b, b * nao + a))
-            x = _average(blocks[pairs, slots], "Hamiltonian").T * scale
-            y = _average(overlap[pairs, slots], name)
             i, j = orbital[left[row], a], orbital[right[row], b]
-            if phase_by_row is not None:
-                weight = phase_by_row[row]
-                x, y = x * weight, y * weight
-                hk.index_add_(1, j * dim + i, x.conj())
-                sk.index_add_(0, j * dim + i, y.conj())
-            hk.index_add_(1, i * dim + j, x.to(hk))
-            sk.index_add_(0, i * dim + j, y.to(sk))
-    return hk.view(2, dim, dim), sk.view(dim, dim)
+            direct = i * dim + j
+            backward = j * dim + i if offsite else None
+            weight = phase[row] if offsite and phase is not None else None
+            for block, hk in zip(blocks, hks):
+                x = _average(block[pairs, slots], "Hamiltonian").T * scale
+                _accumulate(hk, x, direct, backward, weight)
+            y = _average(overlap[pairs, slots], name)
+            _accumulate(sk, y, direct, backward, weight)
+    return tuple(hk.view(2, dim, dim) for hk in hks) + (sk.view(dim, dim),)
