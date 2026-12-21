@@ -115,6 +115,7 @@ def run(args):
     else:
         torch.set_num_threads(1)
     data, moments, radii = load_inputs(args)
+    magnetic_fixture = args.npz is None and args.moments is None
     if args.steps and ("Hon" not in data or "Hoff" not in data):
         raise ValueError("training requires Hon and Hoff, use --steps 0 for geometry-only inference")
     print(f"active_orbitals={dict(zip(data.z.tolist(), data.reference_orbitals.sum(1).tolist()))} "
@@ -165,9 +166,11 @@ def run(args):
             if not torch.isfinite(loss):
                 raise FloatingPointError("nonfinite MAE")
             loss.backward()
-            norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1., error_if_nonfinite=True)
+            norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1., error_if_nonfinite=True).item()
+            if magnetic_fixture and step == 0 and norm == 0.:
+                raise AssertionError("the magnetic fixture requires a nonzero initial gradient norm")
             optimizer.step()
-            print(f"step={step+1} MAE={loss.item():.6g} {data.reference_unit} grad_norm={norm.item():.6g}")
+            print(f"step={step+1} MAE={loss.item():.6g} {data.reference_unit} grad_norm={norm:.6g}")
 
     model.eval()
     with torch.inference_mode():
@@ -177,11 +180,15 @@ def run(args):
         reverse = torch.cat((torch.arange(n, device=device), n + data.inv_edge_idx))
         transposed = h[reverse].unflatten(-1, (d, d)).mT.flatten(-2)
         flipped = predict(-moments).flip(1)
-        print(f"max_spin_splitting={(h[:, 0] - h[:, 1]).abs().max().item():.6g} "
+        splitting = (h[:, 0] - h[:, 1]).abs().max().item()
+        print(f"max_spin_splitting={splitting:.6g} "
               f"max_spin_reversal_error={(h - flipped).abs().max().item():.3g} "
               f"max_hermitian_error={(h - transposed).abs().max().item():.3g} {data.reference_unit}")
         torch.testing.assert_close(h, flipped, atol=1e-5, rtol=1e-5)
         torch.testing.assert_close(h, transposed)
+        # Identical spin channels also pass both symmetry checks.
+        if magnetic_fixture and splitting == 0.:
+            raise AssertionError("the magnetic fixture requires nonzero spin splitting")
     if sys.platform != "win32":
         import resource
 
@@ -204,7 +211,7 @@ def main():
     group.add_argument("--radius", type=float, help="uniform PAO radius for all atoms")
     group.add_argument("--radii", help="PAO radii [N] .npy in atom order, constant per element")
     parser.add_argument("--full", action="store_true")
-    parser.add_argument("--edge-chunk-size", type=int, help="maximum edges per attention chunk")
+    parser.add_argument("--edge-chunk-size", type=int, help="maximum rows per attention tensor product")
     parser.add_argument("--steps", type=int, default=1, help="Adam steps, 0 skips fitting and sets c=0")
     args = parser.parse_args()
     if args.steps < 0 or args.index < 0:

@@ -7,7 +7,7 @@ from e3nn import o3
 from torch import Tensor, nn
 
 from ..overlap_reference import (
-    _EV, _check_block_partitions, _matrix, _pairs, _tensor, _working_unit,
+    _EV, _check_block_partitions, _pairs, _shared_h0, _tensor, _working_unit,
     reference_basis,
 )
 
@@ -92,18 +92,8 @@ class OpenMXH0Encoder(nn.Module):
         _check_block_partitions(data)
         src, dst, reverse = _pairs(data, len(z), allow_half=False)
 
-        def shared(name, left, right, inv):
-            mask = left[:, :, None] & right[:, None, :]
-            h = _tensor(data, name)
-            channels = 2 if h.ndim == 3 and h.size(1) == 2 else 1
-            h = _matrix(data, name, mask, inv, channels,
-                        dtype=torch.promote_types(torch.float32, h.dtype))
-            if channels == 2 and not torch.allclose(h[:, 0], h[:, 1], atol=1e-6):
-                raise ValueError(f"{name} must be shared by both spins")
-            return h.mean(1)
-
-        on = shared("Hon0", valid, valid, None)
-        off = shared("Hoff0", valid[src], valid[dst], reverse)
-        blocks = (torch.cat((on, off)) * scale).to(dtype=self.projection.weight.dtype)
+        on = _shared_h0(data, "Hon0", valid[:, :, None] & valid[:, None, :], None)
+        off = _shared_h0(data, "Hoff0", valid[src, :, None] & valid[dst, None, :], reverse)
+        blocks = (torch.cat((on, off))[:, 0] * scale).to(dtype=self.projection.weight.dtype)
         features = self.projection(self.decompose(blocks))
         return features.split((len(z), len(src)))

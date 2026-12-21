@@ -19,11 +19,13 @@ python -m examples.nextham_smoke --full --steps 2 --edge-chunk-size 3
 ```
 
 Both examples start from fresh weights. They fit a single synthetic periodic
-Cr–I graph, report masked matrix MAE in the graph's energy unit, check finite
-gradients during training, and check spin reversal and Hermiticity after the
-last step. The synthetic graph has two atoms and four directed bonds. A chunk
-size of three exercises chunk boundaries even on this graph. These checks
-measure implementation behavior. They cannot establish material accuracy.
+Cr–I graph, report masked matrix MAE in the graph's energy unit and check
+finite gradients, spin reversal and Hermiticity. With the built-in moments
+of +0.75 and −0.25, the example also requires a nonzero initial gradient
+norm during training and distinct spin channels even with `--steps 0`.
+Identical channels would pass the reversal check alone. External graphs and
+moment arrays may legitimately give zero splitting. These checks measure
+implementation behavior. They cannot establish material accuracy.
 
 ## Test a real graph
 
@@ -55,10 +57,12 @@ python -m examples.nextham_smoke --device cuda --npz graph_data.npz --index 0 \
   checkpoint or predictions are saved. For a scientific fit, estimate the
   coefficient on the training split only and keep it fixed for validation.
 - `--full` selects the four-layer variant. Start small on large structures.
-  `--edge-chunk-size` bounds each edge-local tensor product and recomputes
-  those activations during backward. Neighbor normalization still spans
-  every incoming edge. Output blocks, attention values and other full-graph
-  tensors still scale with the total edge count.
+  `--edge-chunk-size` limits rows per call to the two attention tensor
+  products, `message_tp` and `value_tp`. Training recomputes those activations
+  during backward. On the synthetic graph, four bonds and two temporary
+  onsite loops give two chunks of three rows at size three. TraceGrad still
+  processes all six rows at once. Attention normalization spans all incoming
+  edges per atom, and the final readout processes all selected blocks together.
 
 ## Reuse a model in Python
 
