@@ -11,6 +11,19 @@ def gradient_snapshot(model):
             for name, p in model.named_parameters() if p.requires_grad}
 
 
+def loss_gradients(model, matrix, auxiliary):
+    """Separate two unclipped gradients from one shared forward, clearing .grad."""
+    model.zero_grad(set_to_none=True)
+    try:
+        auxiliary.backward(retain_graph=True)
+        other = gradient_snapshot(model)
+        model.zero_grad(set_to_none=True)
+        matrix.backward()
+        return gradient_snapshot(model), other
+    finally:
+        model.zero_grad(set_to_none=True)
+
+
 def parameter_snapshot(model):
     """Copy trainable parameters before or after an optimizer step."""
     return {name: p.detach().to("cpu", copy=True)

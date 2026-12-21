@@ -10,7 +10,8 @@ import torch
 import yaml
 
 from hamgnn.models.nextham.comparison import (
-    compare_gradients, compare_updates, gradient_alignment, gradient_snapshot, parameter_snapshot,
+    compare_gradients, compare_updates, gradient_alignment, gradient_snapshot, loss_gradients,
+    parameter_snapshot,
 )
 from hamgnn.models.overlap_reference import HARTREE_TO_EV
 from .nextham_train import (
@@ -98,15 +99,9 @@ def _compare(initial, native, candidate, unit):
 
 def _alignment(model, item, cfg):
     """Compare unclipped matrix and weighted spectral gradients at fixed weights."""
-    model.zero_grad(set_to_none=True)
     _, matrix, terms, _, _ = loss_components(model, item, cfg)
     auxiliary = sum(cfg.weights.get(k, 0.) * v for k, v in terms.items())
-    auxiliary.backward(retain_graph=True)
-    gradient = gradient_snapshot(model)
-    model.zero_grad(set_to_none=True)
-    matrix.backward()
-    result = gradient_alignment(gradient_snapshot(model), gradient)
-    model.zero_grad(set_to_none=True)
+    result = gradient_alignment(*loss_gradients(model, matrix, auxiliary))
     return dict(result, matrix_ev2=matrix.item(), auxiliary_ev2=auxiliary.item())
 
 
