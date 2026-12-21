@@ -110,6 +110,36 @@ def make_model(data, cfg):
     return torch.nn.ModuleList([rep, head])
 
 
+def configure_execution(model, *, grouped=False, orbital_maps=False, retain_activations=False,
+                        chunk_size=None):
+    """Select runtime kernels after loading weights, without changing the model config."""
+    from hamgnn.models.continuous_collinear import configure_orbital_maps
+
+    if not all(type(v) is bool for v in (grouped, orbital_maps, retain_activations)):
+        raise ValueError("execution switches must be boolean")
+    if chunk_size is not None and (type(chunk_size) is not int or chunk_size < 1):
+        raise ValueError("chunk_size must be a positive integer")
+    rep, head = model
+    for block in rep.blocks:
+        size = block.configured_chunk_size if chunk_size is None else chunk_size
+        block.configure_execution(grouped=grouped, recompute=not retain_activations,
+                                  edge_chunk_size=size)
+    configure_orbital_maps(head, enabled=orbital_maps)
+
+
+def _execution_args(parser):
+    parser.add_argument("--grouped", action="store_true", help="group attention products by input irrep")
+    parser.add_argument("--orbital-maps", action="store_true", help="precompute OpenMX output transforms")
+    parser.add_argument("--retain-activations", action="store_true",
+                        help="keep chunk activations instead of replaying them in backward (higher memory)")
+    parser.add_argument("--chunk-size", type=int, help="override the configured attention chunk size")
+
+
+def _execution_options(args):
+    return dict(grouped=args.grouped, orbital_maps=args.orbital_maps,
+                retain_activations=args.retain_activations, chunk_size=args.chunk_size)
+
+
 def _log(event, **values):
     print(json.dumps(dict(event=event, **values), allow_nan=False), flush=True)
 
@@ -153,28 +183,41 @@ def _spectral(item, h, cfg, kpoint, diagnostics, timer, phase):
     return terms, spectrum
 
 
-def objective(model, item, cfg, *, diagnostics=False, timer=None, phase="train", kpoint=None):
-    """Return a differentiable loss and detached metrics for a single crystal."""
+def loss_components(model, item, cfg, *, diagnostics=False, timer=None, phase="train", kpoint=None):
+    """Shared forward pass for training and the read-only execution benchmark."""
     timer = timer or StageTimer(item.target.device)
     with timer.measure(phase + ".forward"):
         h = continuous_collinear(*model, item.graphs, item.moments, saturation=cfg.saturation,
                                 exchange_mode="periodic")
         loss, mae = item.errors(h)
     metrics = dict(mse_ev2=loss.item(), mae_mev=1000 * mae.item())
-    spectrum = {}
+    terms, spectrum = {}, {}
     if cfg.occupied is not None and (diagnostics or any(cfg.weights.values())):
         point = cfg.kpoint if kpoint is None else kpoint
         terms, spectrum = _spectral(item, h, cfg, point, diagnostics, timer, phase)
-        for name, value in terms.items():
-            metrics[name + "_ev2"] = value.item()
-            loss = loss + cfg.weights.get(name, 0.) * value
         if diagnostics:
             metrics["spacing_mae_mev"] = abs(spectrum["target_mev"] - spectrum["prediction_mev"])
             t0, t1 = spectrum["target_up"]
             p0, p1 = spectrum["prediction_up"]
             metrics["spin_mismatch_fraction"] = float(t0 > p1 or p0 > t1)
+    return h, loss, terms, metrics, spectrum
+
+
+def total_loss(matrix, terms, cfg):
+    loss = matrix
+    for name, value in terms.items():
+        loss = loss + cfg.weights.get(name, 0.) * value
     if not torch.isfinite(loss):
         raise FloatingPointError("nonfinite objective")
+    return loss
+
+
+def objective(model, item, cfg, *, diagnostics=False, timer=None, phase="train", kpoint=None):
+    """Return a differentiable loss and detached metrics for a single crystal."""
+    _, matrix, terms, metrics, spectrum = loss_components(
+        model, item, cfg, diagnostics=diagnostics, timer=timer, phase=phase, kpoint=kpoint)
+    loss = total_loss(matrix, terms, cfg)
+    metrics.update({name + "_ev2": value.item() for name, value in terms.items()})
     metrics["loss_ev2"] = loss.item()
     return loss, metrics, spectrum
 
@@ -276,16 +319,7 @@ def _load(path, meta, *, initialize=False):
     return state
 
 
-def run(cfg, checkpoint, *, device="cpu", resume=False, evaluate=False, stop_after=None,
-        init_from=None, profile=False):
-    """Start, initialize from model weights, resume or evaluate a saved run."""
-    path = Path(checkpoint)
-    if sum((resume, evaluate, init_from is not None)) > 1:
-        raise ValueError("choose one of resume, evaluate or init_from")
-    if path.exists() and not (resume or evaluate):
-        raise FileExistsError(f"{path} already exists, use --resume or a fresh checkpoint path")
-    if stop_after is not None and not 1 <= stop_after <= cfg.epochs:
-        raise ValueError("stop_after must be between 1 and epochs")
+def _prepare_device(device, seed):
     if any(int(os.environ.get(key, "1")) != 1 for key in
            ("WORLD_SIZE", "SLURM_STEP_NUM_TASKS", "OMPI_COMM_WORLD_SIZE", "PMI_SIZE")):
         raise ValueError("run one process per experiment")
@@ -294,17 +328,37 @@ def run(cfg, checkpoint, *, device="cpu", resume=False, evaluate=False, stop_aft
         torch.cuda.reset_peak_memory_stats(device)
         torch.backends.cuda.matmul.allow_tf32 = False
         torch.backends.cudnn.allow_tf32 = False
-    torch.manual_seed(cfg.seed)
+    torch.manual_seed(seed)
+    return device
+
+
+def _data_and_meta(cfg):
+    data = TrainingData(cfg.npz, cfg.split, radii=cfg.radii, moments=cfg.moments,
+                        cutoff=cfg.cutoff, width=cfg.width)
+    config = asdict(cfg)
+    if cfg.train_kpoints is None:
+        del config["train_kpoints"]  # preserve the stage 3 checkpoint schema
+    meta = dict(version=1, config=config, train=data.train_idx, val=data.val_idx,
+                sources=data.source_signature(),
+                basis=data.basis_def, radii=data.radii, exchange_mode="periodic")
+    return data, meta
+
+
+def run(cfg, checkpoint, *, device="cpu", resume=False, evaluate=False, stop_after=None,
+        init_from=None, profile=False, grouped=False, orbital_maps=False,
+        retain_activations=False, chunk_size=None):
+    """Start, initialize from model weights, resume or evaluate a saved run."""
+    path = Path(checkpoint)
+    if sum((resume, evaluate, init_from is not None)) > 1:
+        raise ValueError("choose one of resume, evaluate or init_from")
+    if path.exists() and not (resume or evaluate):
+        raise FileExistsError(f"{path} already exists, use --resume or a fresh checkpoint path")
+    if stop_after is not None and not 1 <= stop_after <= cfg.epochs:
+        raise ValueError("stop_after must be between 1 and epochs")
+    device = _prepare_device(device, cfg.seed)
     timer = StageTimer(device, enabled=profile)
     with timer.measure("setup.data"):
-        data = TrainingData(cfg.npz, cfg.split, radii=cfg.radii, moments=cfg.moments,
-                            cutoff=cfg.cutoff, width=cfg.width)
-        config = asdict(cfg)
-        if cfg.train_kpoints is None:
-            del config["train_kpoints"]  # preserve the stage 3 checkpoint schema
-        meta = dict(version=1, config=config, train=data.train_idx, val=data.val_idx,
-                    sources=data.source_signature(),
-                    basis=data.basis_def, radii=data.radii, exchange_mode="periodic")
+        data, meta = _data_and_meta(cfg)
     if resume or evaluate or init_from is not None:
         with timer.measure("setup.load"):
             state = _load(init_from if init_from is not None else path, meta,
@@ -329,7 +383,14 @@ def run(cfg, checkpoint, *, device="cpu", resume=False, evaluate=False, stop_aft
                 if resume:
                     optimizer.load_state_dict(state["optimizer"])
             del state
+    execution = dict(grouped=grouped, orbital_maps=orbital_maps,
+                     retain_activations=retain_activations, chunk_size=chunk_size)
+    if any(execution.values()) or chunk_size is not None:
+        with timer.measure("setup.execution"):
+            configure_execution(model, **execution)
+    execution["chunk_size"] = model[0].blocks[0].edge_chunk_size
     _log("setup", epoch=epoch, device=str(device), train=len(data.train_idx), val=len(data.val_idx),
+         execution=execution,
          trainable=sum(p.numel() for p in model.parameters() if p.requires_grad),
          coefficient_ev=model[1].overlap_reference.coefficient, weights=cfg.weights, origin=origin)
     last = stop_after or cfg.epochs
@@ -342,7 +403,7 @@ def run(cfg, checkpoint, *, device="cpu", resume=False, evaluate=False, stop_aft
                 summary = validate(model, data, cfg, device, current, timer)
             with timer.measure("checkpoint"):
                 _save(path, meta=meta, epoch=current, model=model.state_dict(),
-                      optimizer=optimizer.state_dict(), origin=origin)
+                      optimizer=optimizer.state_dict(), origin=origin, execution=execution)
     if profile:
         _log("timing", stages=timer.summary())
     if device.type == "cuda":
@@ -357,6 +418,7 @@ def main():
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--profile", action="store_true", help="report synchronized stage timings")
     parser.add_argument("--no-jit-opt", action="store_true", help="disable TorchScript runtime optimization")
+    _execution_args(parser)
     parser.add_argument("--stop-after", type=int, help="absolute epoch, preserving the LR schedule")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--resume", action="store_true")
@@ -368,7 +430,8 @@ def main():
         _log("runtime", profile=args.profile, no_jit_opt=args.no_jit_opt)
     with torch.jit.optimized_execution(False) if args.no_jit_opt else nullcontext():
         run(config, args.checkpoint, device=args.device, stop_after=args.stop_after,
-            resume=args.resume, evaluate=args.evaluate, init_from=args.init_from, profile=args.profile)
+            resume=args.resume, evaluate=args.evaluate, init_from=args.init_from, profile=args.profile,
+            **_execution_options(args))
 
 
 if __name__ == "__main__":
