@@ -107,15 +107,19 @@ graph payloads. Keep a distinct checkpoint path for each experiment.
 The default training loss is mean squared error in eV² over active entries
 of both spins, including the two directions of every bond. Each structure
 has equal weight. The optional terms add their individually weighted mean
-squared errors to this value. All use a fixed energy zero shared by both
-spins. No energy offsets are fitted to the predictions.
+squared errors to this value. The matrix and projection losses preserve
+the absolute energy reference. Only the new edge loss removes one common
+shift across both spins.
 
-At a single fractional reciprocal coordinate, the code sums all periodic
-images with phase exp(+2πi k·R) in active orbital order. It solves the
-target generalized eigenproblem in complex128 using the positive-definite
-physical S. For each spin, C contains S-orthonormal target eigenvectors.
-The error matrix is C† H_pred C − diag(E_target). Gradients flow through
-the predicted blocks. Only diagnostics diagonalize predictions.
+At a fractional reciprocal coordinate the code sums all periodic images
+with phase exp(+2πi k·R) in active orbital order. The runner assembles
+the target and prediction together with a shared positive-definite
+physical S. It uses float64 at exactly Γ and complex128 elsewhere. The
+standalone `assemble_k` API still returns complex128. For projections,
+C contains S-orthonormal target eigenvectors per spin. The error matrix
+is C† H_pred C − diag(E_target). Gradients flow through the prediction.
+Training solves the predicted spectrum only when `weights.edges` is
+positive. Without projections the solver skips target eigenvectors.
 
 - `occupied` is the filling across both spins. Set it to `null` and leave
   all weights zero to skip spectral work entirely. With a filling and zero
@@ -129,6 +133,9 @@ the predicted blocks. Only diagnostics diagonalize predictions.
   averages the squared error within the selected same-spin blocks. This
   reduces dilution by remote states. A state outside this target window
   can still move into the predicted gap.
+- `edges` compares ranked energies in both spin channels. It targets the
+  last occupied and first unoccupied levels of each spin using the
+  **target** spin counts. See the example below.
 - The P cutoff and both window boundaries expand through ties within
   `degeneracy_tol` eV. Spin-up counts are inclusive ranges, for example
   `[432,432]` for a unique count. Ties across spins can widen that range.
@@ -137,8 +144,86 @@ the predicted blocks. Only diagnostics diagonalize predictions.
   local spacing cannot determine the indirect gap. Verify the filling for
   each material and valence convention.
 
-The target basis is recomputed per structure, avoiding a dataset-sized
-cache. A single complex128 two-spin basis at 1,632 orbitals per spin takes
-about 81 MiB before eigensolver workspace and autograd. Spectral calculation
-cost is independent of attention chunk size. The pilot is intended to
-measure that cost and the sensitivity of the spacing to the new terms.
+## Detect spin crossings at the filling
+
+Take the lowest N target levels over both spins. If this includes 432
+up and 432 down, compare ranks 432 and 433 of each spin in the complete
+target and predicted spectra. An empty or full spin contributes the
+single available edge. Let e be the vector of predicted minus target
+edge energies in eV. The new loss is `mean((e - mean(e))**2)`. Subtracting
+a single mean keeps the relative shift between spins observable. The
+default weight is zero. This extension is experimental.
+
+For example, if the target has one up level at −1 eV and one down level
+at +1 eV and the predicted spins are swapped, both sorted spacings are
+2 eV at filling one. The signed margin is −2 eV and the edge loss is
+4 eV². Read these JSON fields together.
+
+| Field | Interpretation |
+| --- | --- |
+| `prediction_mev` | Adjacent spacing after independently sorting the joint prediction. Always nonnegative. |
+| `margin_mev` | Lowest predicted empty level minus highest predicted filled level at **target** spin counts. A negative value means those sectors overlap. |
+| `edge_rmse_mev` | RMS centered edge error for one structure, including when the training weight is zero. |
+| `spin_mismatch_fraction` | Validation fraction with disjoint target and predicted spin-up count ranges. Overlapping ranges may include ties. |
+
+If a tied target permits multiple spin counts, the margin and edge RMSE
+are null. A nonzero edge weight raises an error for that structure.
+In the predicted spectrum, consecutive same-spin levels within
+`degeneracy_tol` share the gradient equally. This symmetric choice at
+exact ties is a gradient approximation for near ties. The forward loss
+always uses the actual ranked energies. This objective cannot guarantee
+the correct band character or an indirect gap.
+
+## Compare runs starting from one checkpoint
+
+Keep the original `matrix.yaml` and checkpoint from the matrix pilot.
+Copy the YAML to `edges.yaml` and change only the mapping below. The
+example weight is a scale probe. Use fresh output paths.
+
+```yaml
+weights: {pp: 0., qq: 0., pq: 0., frontier: 0., edges: 0.0001}
+```
+
+```bash
+for name in matrix edges; do
+    time python -m examples.nextham_train --device cuda --config "$name.yaml" \
+        --init-from matrix.pt --checkpoint "runs/$name-next.pt" \
+        --profile --no-jit-opt > "$name-next.log"
+done
+```
+
+`--init-from` loads the model and reference coefficient, resets AdamW,
+and restarts the epoch counter, shuffle and learning-rate schedule. The
+source metadata must match except for the loss weights. The new checkpoint
+records its origin. `--resume` restores the optimizer and requires the
+entire original configuration. To evaluate a stage 3 checkpoint, use its
+unmodified YAML, including the exact weights mapping. Adding even a zero
+weight changes that mapping.
+
+`--profile` synchronizes the selected CUDA device at stage boundaries.
+The `timing` record reports cumulative seconds and call counts. Compare
+`setup.*`, the first evaluation (`initial.*`), `train.*` and later
+`validation.*` separately. The first backward can include compilation.
+Stage totals exclude process startup, imports and some logging overhead.
+Use wall time as well. `--no-jit-opt` disables TorchScript runtime
+optimization for this invocation. Keep both flags identical within a
+comparison and measure their cost before using them for longer runs.
+
+## Sample training k points
+
+The optional list below adapts [NextHAM's one-point sampling](https://github.com/DavidYin94/NextHAM/blob/4397dc4933510d9d568f7a36f7d68e4904be0a6e/train_val.py#L270-L282).
+Start a fresh run when changing the list.
+
+```yaml
+kpoint: [0., 0., 0.]
+train_kpoints: [[0., 0., 0.], [0.25, 0., 0.], [0., 0.25, 0.]]
+```
+
+Each spectral training visit draws one entry uniformly with replacement.
+Only the selected point is assembled. The epoch seed and shuffled visit
+order reproduce the draws on restart. The `sample` event pairs dataset
+indices with zero-based list indices. Omit the list to keep training
+and validation at `kpoint`. Validation always uses `kpoint`, so changing
+the training list cannot turn this single-point diagnostic into a
+Brillouin-zone average. Verify the filling and the spin-count convention
+at every chosen point. These coordinates are illustrative.

@@ -36,6 +36,8 @@ def test_pilot_config_and_schedule():
     dict(weights={"pp": -1.}), dict(weights={"pp": float("nan")}),
     dict(weights={"px": .1}), dict(kpoint=[0, 1]), dict(structures_per_step=0),
     dict(epochs=True), dict(validate_every=0), dict(warmup_steps=-1),
+    dict(weights={"edges": 1.}), dict(occupied=2, weights={"edges": True}),
+    dict(occupied=2, weights={"edges": .1, "pp": float("inf")}),
 ])
 def test_invalid_run_options(kwargs):
     with pytest.raises(ValueError):
@@ -58,7 +60,7 @@ def test_equal_structure_weight_and_partial_last_step(monkeypatch):
             visits.append(index)
             return (index + 1) * .1
 
-    def objective(model, item, cfg):
+    def objective(model, item, cfg, **kwargs):
         return model.weight.sum() * item, {"loss_ev2": item}, {}
 
     monkeypatch.setattr(training, "objective", objective)
@@ -96,6 +98,20 @@ def test_openmx_train_resume_and_evaluate(tmp_path, monkeypatch, capsys, request
         evaluation = training.run(cfg, checkpoint, evaluate=True)
         assert before == checkpoint.read_bytes()
         uninterrupted = training.run(cfg, "full.pt")
+        edge_cfg = replace(cfg, weights={"edges": .001})
+        with pytest.raises(ValueError, match="mismatch"):
+            training.run(edge_cfg, checkpoint, resume=True)
+        with pytest.raises(ValueError, match="mismatch"):
+            training.run(replace(edge_cfg, occupied=52), "new.pt", init_from=checkpoint)
+        with pytest.raises(FileExistsError):
+            training.run(edge_cfg, checkpoint, init_from=checkpoint)
+        with pytest.raises(ValueError, match="choose one"):
+            training.run(edge_cfg, "new.pt", resume=True, init_from=checkpoint)
+        training.run(edge_cfg, "new.pt", init_from=checkpoint, stop_after=1, profile=True)
+        assert before == checkpoint.read_bytes()
+        new = torch.load("new.pt", weights_only=True)
+        assert new["epoch"] == 1 and new["origin"] == dict(checkpoint=str(checkpoint), epoch=2)
+        assert all(float(s["step"]) == 1 for s in new["optimizer"]["state"].values())
     assert evaluation == pytest.approx(resumed)
     assert uninterrupted == pytest.approx(resumed)
     saved = torch.load(checkpoint, weights_only=True)
@@ -113,12 +129,21 @@ def test_openmx_train_resume_and_evaluate(tmp_path, monkeypatch, capsys, request
     assert events[0]["coefficient_ev"] == pytest.approx(ref.fit([g]))
     assert all(e["index"] == 0 for e in events if e["event"] == "spacing")
     steps = [e for e in events if e["event"] == "update"]
-    assert [e["step"] for e in steps] == [1, 2, 1, 2]
-    for e in steps:
+    assert [e["step"] for e in steps] == [1, 2, 1, 2, 1]
+    for e in steps[:-1]:
         assert 0 < e["grad_norm"] < float("inf")
         extra = sum(w * e[name + "_ev2"] for name, w in cfg.weights.items())
         assert e["loss_ev2"] == pytest.approx(e["mse_ev2"] + extra)
     assert "spacing_mae_mev" in resumed
+    first = [e for e in events if e["event"] == "validation"][-2]
+    assert first["epoch"] == 0 and first["mae_mev"] == pytest.approx(resumed["mae_mev"])
+    assert first["spacing_mae_mev"] == pytest.approx(resumed["spacing_mae_mev"], abs=1e-7)
+    assert steps[-1]["edges_ev2"] > 0
+    assert events[-1]["event"] == "timing"
+    stages = events[-1]["stages"]
+    assert stages["initial.forward"]["calls"] == stages["validation.prediction"]["calls"] == 1
+    assert stages["train.prediction"]["calls"] == stages["train.backward"]["calls"] == 1
+    assert "train.projection" not in stages
     np.save("spins.npy", [-.75, .25])
     with pytest.raises(ValueError, match="mismatch"):
         training.run(cfg, checkpoint, resume=True)
@@ -145,3 +170,131 @@ def test_matrix_only_path_does_not_require_physical_overlap(monkeypatch):
     with pytest.raises(ValueError, match="physical"):
         training.objective([], item, cfg, diagnostics=True)
     training.objective([], item, replace(cfg, occupied=None), diagnostics=True)
+
+
+@pytest.mark.parametrize("project", [False, True])
+def test_edge_objective_reuses_solve_and_reports_signed_margin(monkeypatch, project):
+    """A spin swap leaves the sorted spacing unchanged and reverses the margin."""
+    g = synthetic_graph()
+    g.Son, g.Soff = g.Sgon.clone(), torch.zeros_like(g.Sgoff)
+    g.Hon = g.Son[:, None] * torch.tensor([[-1.], [1.]])
+    g.Hoff.zero_()
+    g.reference_unit = "eV"
+    data = training.TrainingData([g, g], dict(train_idx=[0], val_idx=[1]), radii=[8., 8.],
+                                 cutoff=16., width=1.)
+    item = data.prepare(0)
+    h = item.target.flip(1).requires_grad_()
+    monkeypatch.setattr(training, "continuous_collinear", lambda *a, **kw: h)
+    original = training.SubspaceReference.predicted_energies
+    calls = []
+
+    def record(ref, prediction):
+        calls.append(prediction.dtype)
+        return original(ref, prediction)
+
+    monkeypatch.setattr(training.SubspaceReference, "predicted_energies", record)
+    cfg = config(occupied=51, frontier=2, weights={"edges": .1, "frontier": float(project)})
+    loss, metrics, spacing = training.objective([], item, cfg, diagnostics=True)
+    assert calls == [torch.float64]
+    assert metrics["spacing_mae_mev"] == pytest.approx(0.)
+    assert metrics["spin_mismatch_fraction"] == 1.
+    assert spacing["margin_mev"] == pytest.approx(-2000.)
+    assert spacing["edge_rmse_mev"] == pytest.approx(2000.)
+    assert metrics["edges_ev2"] == pytest.approx(4.)
+    assert spacing["target_up"] == (51, 51) and spacing["prediction_up"] == (0, 0)
+    base = training.objective([], item, replace(cfg, weights={"frontier": float(project)}))[0]
+    assert calls == [torch.float64]  # no predicted solve in the projection-only training path
+    diff = loss - base
+    assert diff.item() == pytest.approx(.4)
+    grad, = torch.autograd.grad(diff, h)
+    assert torch.isfinite(grad).all() and grad.norm() > 0
+
+
+def test_ambiguous_target_keeps_spacing_but_refuses_edge_training(monkeypatch):
+    g = synthetic_graph()
+    g.Son, g.Soff = g.Sgon.clone(), torch.zeros_like(g.Sgoff)
+    g.Hon.zero_()
+    g.Hoff.zero_()
+    data = training.TrainingData([g, g], dict(train_idx=[0], val_idx=[1]), radii=[8., 8.],
+                                 cutoff=16., width=1.)
+    item = data.prepare(0)
+    monkeypatch.setattr(training, "continuous_collinear", lambda *a, **kw: item.target)
+    cfg = config(occupied=3)
+    _, metrics, row = training.objective([], item, cfg, diagnostics=True)
+    assert row["margin_mev"] is None and row["edge_rmse_mev"] is None
+    assert row["target_up"] == (0, 3)
+    assert metrics["spacing_mae_mev"] == metrics["spin_mismatch_fraction"] == 0.
+    with pytest.raises(ValueError, match="ambiguous target spin counts"):
+        training.objective([], item, replace(cfg, weights={"edges": .001}))
+
+
+@pytest.mark.parametrize("points", [[], [1., 2., 3.], [[0., 1.]], [[True, 0., 0.]],
+                                    [[0., float("nan"), 0.]], [[0., 1., 0.], None]])
+def test_invalid_training_mesh(points):
+    with pytest.raises(ValueError, match="train_kpoints"):
+        config(train_kpoints=points)
+
+
+def test_training_k_draws_preserve_order_and_restart(monkeypatch, capsys):
+    points = [[0., 0., 0.], [.25, 0., 0.], [0., .25, .5]]
+    cfg = config(train_kpoints=points, occupied=1, weights={"pp": .5},
+                 structures_per_step=4, epochs=3)
+    rows = []
+
+    class Data:
+        train_idx = list(range(20, 31))
+
+        @staticmethod
+        def prepare(index, device):
+            return index
+
+    def objective(model, item, cfg, *, kpoint, **kwargs):
+        rows.append((item, kpoint))
+        return model.weight.sum(), {"loss_ev2": 1.}, {}
+
+    monkeypatch.setattr(training, "objective", objective)
+
+    def draw(config, epoch):
+        rows.clear()
+        model = torch.nn.Linear(1, 1, bias=False)
+        optimizer = torch.optim.SGD(model.parameters(), lr=config.lr)
+        before = torch.get_rng_state()
+        training.train_epoch(model, Data(), config, optimizer, "cpu", epoch)
+        assert torch.equal(before, torch.get_rng_state())
+        events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+        logged = [(i, points[k]) for e in events if e["event"] == "sample"
+                  for i, k in zip(e["indices"], e["kpoint_indices"])]
+        assert logged == (rows if config.train_kpoints else [])
+        return rows.copy()
+
+    first = draw(cfg, 1)
+    second = draw(cfg, 2)
+    assert first != second and len({tuple(k) for _, k in second}) > 1
+    assert sorted(i for i, _ in second) == Data.train_idx
+    assert draw(cfg, 2) == second
+    fixed = draw(replace(cfg, train_kpoints=None), 2)
+    assert fixed == [(i, None) for i, _ in second]
+
+
+def test_sampled_training_and_fixed_validation_use_separate_points(monkeypatch):
+    cfg = config(occupied=51, train_kpoints=[[.25, 0., 0.]], weights={"edges": .01})
+    g = synthetic_graph()
+    g.Son, g.Soff = g.Sgon.clone(), g.Sgoff.clone()
+    data = training.TrainingData([g, g], dict(train_idx=[0], val_idx=[1]), radii=[8., 8.],
+                                 cutoff=16., width=1.)
+    item = data.prepare(0)
+    h = item.target.flip(1).requires_grad_()
+    monkeypatch.setattr(training, "continuous_collinear", lambda *a, **kw: h)
+    seen = []
+    original = training.assemble_pair
+
+    def record(graph, target, pred, kpoint):
+        seen.append(kpoint)
+        return original(graph, target, pred, kpoint)
+
+    monkeypatch.setattr(training, "assemble_pair", record)
+    loss, metrics, _ = training.objective([], item, cfg, kpoint=cfg.train_kpoints[0])
+    loss.backward()
+    assert metrics["edges_ev2"] > 0 and h.grad.isfinite().all()
+    training.validate(torch.nn.ModuleList(), data, cfg, "cpu", 1)
+    assert seen == [[.25, 0., 0.], [0., 0., 0.]]
