@@ -8,7 +8,7 @@ from e3nn import o3
 from torch_geometric.data import Data
 
 from hamgnn.models.nextham.encoder import OpenMXH0Encoder
-from hamgnn.models.overlap_reference import HARTREE_TO_EV
+from hamgnn.models.overlap_reference import HARTREE_TO_EV, OverlapReference
 
 
 @pytest.mark.parametrize("nao", [13, 14, 19, 26])
@@ -100,6 +100,33 @@ def test_units_duplicate_spins_padding_and_gradients():
         assert torch.isfinite(x.grad).all() and x.grad.abs().sum() > 0
         assert not x.grad[x.isnan()].any()
         torch.testing.assert_close(x.grad[:, 0], x.grad[:, 1])
+
+
+@pytest.mark.parametrize("name, rows", [("Hon0", [0]), ("Hoff0", [1, 2])])
+@pytest.mark.parametrize("base_ha, delta_ha, accepted", [
+    (0., 5e-7 / HARTREE_TO_EV, True),  # Below the absolute tolerance of 1e-6 eV.
+    (0., 5e-7, False),                 # Previously accepted only in Hartree.
+    (.1, 5e-7, True),                  # The relative tolerance still applies.
+])
+def test_spin_copy_tolerance_is_unit_independent(name, rows, base_ha, delta_ha, accepted):
+    encoder = OpenMXH0Encoder("0e")
+    reference = OverlapReference(mode="fixed", coefficient=0.)
+    for unit, scale in (("Hartree", 1.), ("eV", HARTREE_TO_EV)):
+        data = _graph()
+        data.reference_unit = unit
+        data.Sgon = torch.zeros_like(data.Hon0)
+        data.Sgoff = torch.zeros_like(data.Hoff0)
+        data[name] = data[name][:, None, :].repeat(1, 2, 1)
+        # Alter both reverse images together so each spin remains Hermitian.
+        data[name][rows, :, 0] = torch.tensor([base_ha, base_ha + delta_ha])
+        data.Hon0 *= scale
+        data.Hoff0 *= scale
+        for read in (encoder, reference.blocks):
+            if accepted:
+                read(data)
+            else:
+                with pytest.raises(ValueError, match=f"{name} must be shared by both spins"):
+                    read(data)
 
 
 def test_no_edges():
