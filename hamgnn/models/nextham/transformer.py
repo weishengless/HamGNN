@@ -106,9 +106,10 @@ class NextHAMTransformerBlock(nn.Module):
             raise ValueError("NextHAM requires 0e in both irreps_hidden and irreps_sh")
         if num_heads < 1 or num_radial < 1 or radial_hidden < 2:
             raise ValueError("Require num_heads >= 1, num_radial >= 1 and radial_hidden >= 2")
-        if edge_chunk_size is not None and (type(edge_chunk_size) is not int or edge_chunk_size < 1):
-            raise ValueError("edge_chunk_size must be a positive integer or None")
-        self.edge_chunk_size = edge_chunk_size
+        self.configured_chunk_size = edge_chunk_size
+        self._grouped_ops = None
+        self.configure_execution(edge_chunk_size=edge_chunk_size)
+        self.register_load_state_dict_post_hook(self._refresh_grouped)
         self.num_heads = num_heads
         self.irreps_hidden = hidden
         self.norm_node = _IrrepLayerNorm(hidden)
@@ -143,11 +144,61 @@ class NextHAMTransformerBlock(nn.Module):
             o3.Linear(gate.irreps_out, hidden, biases=True),
         )
 
-    def _scores_values(self, pairs, edge_sh, edge_radial):
-        messages = self.message_tp(pairs, edge_sh, self.radial(edge_radial))
-        logits = self.score(torch.cat((edge_radial, self.invariants(messages)), -1))
-        values = self.value(self.value_tp(self.value_gate(messages), edge_sh))
-        return logits, values
+    @property
+    def grouped(self):
+        return self._grouped_ops is not None
+
+    def _make_grouped_ops(self):
+        from .grouped import GroupedProduct
+        from .grouped_linear import GroupedLinear
+
+        # The buffers must also work in training after a switch during inference.
+        with torch.inference_mode(False), torch.no_grad():
+            return nn.ModuleDict({
+                "message_tp": GroupedProduct(self.message_tp),
+                "value_tp": GroupedProduct(self.value_tp),
+                "invariants": GroupedLinear(self.invariants),
+                "value_gate": GroupedLinear(self.value_gate[0]),
+                "value": GroupedLinear(self.value),
+            }).train(self.training)
+
+    @staticmethod
+    def _refresh_grouped(block, incompatible_keys):
+        # Loading a checkpoint can replace e3nn's Wigner tensors.
+        if block.grouped:
+            block._grouped_ops = block._make_grouped_ops()
+
+    def configure_execution(self, *, grouped=False, recompute=True, edge_chunk_size=None):
+        """Select edge execution without replacing parameters or changing the checkpoint.
+
+        None processes all edges together. With a chunk size, recompute controls
+        whether backward replays each chunk or retains its forward activations.
+        The constructor's chunk size remains available as configured_chunk_size.
+        """
+        if not isinstance(grouped, bool) or not isinstance(recompute, bool):
+            raise ValueError("grouped and recompute must be booleans")
+        if edge_chunk_size is not None and (type(edge_chunk_size) is not int or edge_chunk_size < 1):
+            raise ValueError("edge_chunk_size must be a positive integer or None")
+        if grouped and not self.grouped:
+            self._grouped_ops = self._make_grouped_ops()
+        elif not grouped:
+            self._grouped_ops = None
+        self.edge_chunk_size = edge_chunk_size
+        self.recompute = recompute
+
+    def _scores_values(self, pairs, edge_sh, edge_radial, ops):
+        if ops is None:
+            messages = self.message_tp(pairs, edge_sh, self.radial(edge_radial))
+            logits = self.score(torch.cat((edge_radial, self.invariants(messages)), -1))
+            values = self.value(self.value_tp(self.value_gate(messages), edge_sh))
+            return logits, values
+
+        messages = ops["message_tp"](pairs, edge_sh, self.radial(edge_radial))
+        invariants = ops["invariants"](messages, self.invariants.weight)
+        logits = self.score(torch.cat((edge_radial, invariants), -1))
+        gated = self.value_gate[1](ops["value_gate"](messages, self.value_gate[0].weight))
+        paths = ops["value_tp"](gated, edge_sh, self.value_tp.weight)
+        return logits, ops["value"](paths, self.value.weight)
 
     def _replayable_scores_values(self, *inputs):
         # Use the same TorchScript execution plan in forward and replay.
@@ -167,21 +218,23 @@ class NextHAMTransformerBlock(nn.Module):
         nodes = self.norm_node(node_features)
         edges = self.norm_edge(edge_features)
         pairs = self.merge(torch.cat((self.source(nodes)[src], self.target(nodes)[dst], edges), -1))
+        # Capture the selected operations so replay uses the forward's kernels.
+        ops = self._grouped_ops
         if self.edge_chunk_size is None:
-            logits, values = self._scores_values(pairs, edge_sh, edge_radial)
+            logits, values = self._scores_values(pairs, edge_sh, edge_radial, ops)
         else:
             # Chunk only edge-local work. All images competing at a given
             # destination must share the same softmax, even across chunks.
             outputs = []
             for inputs in zip(*(x.split(self.edge_chunk_size) for x in (pairs, edge_sh, edge_radial))):
-                if torch.is_grad_enabled():
+                if self.recompute and torch.is_grad_enabled():
                     # An early-stop exception inside e3nn's scripted tensor
                     # products is converted to a RuntimeError by TorchScript.
                     with set_checkpoint_early_stop(False):
-                        outputs.append(checkpoint(self._replayable_scores_values, *inputs,
+                        outputs.append(checkpoint(self._replayable_scores_values, *inputs, ops,
                                                   use_reentrant=False))
                 else:
-                    outputs.append(self._scores_values(*inputs))
+                    outputs.append(self._scores_values(*inputs, ops))
             logits, values = (torch.cat(parts) for parts in zip(*outputs))
         values = values.reshape(src.numel(), self.num_heads, self.irreps_hidden.dim)
 
