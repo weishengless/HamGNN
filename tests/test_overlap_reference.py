@@ -285,3 +285,25 @@ def test_invalid_config_and_fit_fail_before_marking_ready():
             ref.fit(split)
     assert not ref.ready
     assert ref.fit([graph()]) == pytest.approx(1.375)
+
+
+@pytest.mark.parametrize("unit,scale", [("Hartree", 1.), ("eV", HARTREE_TO_EV)])
+def test_energy_and_overlap_hermiticity_use_different_units(unit, scale):
+    g = graph(unit=unit)
+    for name in ("Hon0", "Hoff0", "Hon", "Hoff"):
+        g[name] *= scale
+    # A small one-sided perturbation of the SCF target also passes the fit.
+    g.Hon[1, :, 1] = 5e-8 * scale
+    g.Hon[1, :, 2] = 0.
+    OverlapReference().fit([g])
+    g.Hon[1, :, 1] = 5e-7 * scale
+    with pytest.raises(ValueError, match="Hon must be Hermitian"):
+        OverlapReference().fit([g])
+
+    # The geometric overlap is dimensionless in both representations.
+    g.Sgon[1, 1:3] = torch.tensor([5e-7, 0.])
+    ref = OverlapReference(mode="fixed", coefficient=0.)
+    ref.blocks(g)
+    g.Sgon[1, 1] = 2e-6
+    with pytest.raises(ValueError, match="Sgon must be Hermitian"):
+        ref.blocks(g)

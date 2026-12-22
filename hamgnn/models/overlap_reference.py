@@ -14,6 +14,9 @@ from ..utils.reference_layout import derivative_rows
 
 HARTREE_TO_EV = 27.211386245988
 _EV = {"eV": 1., "Hartree": HARTREE_TO_EV}
+# The OpenMX packer accepts 1e-7 Ha (2.72e-6 eV). Leave room for FP32
+# storage rounding when the same blocks are later read in FP64.
+_HERMITIAN_ATOL_EV = 3e-6
 _H0_SPIN_ATOL_EV = 1e-6
 _CONVENTION = "f * (H0 + c * Sg)"
 
@@ -243,7 +246,9 @@ def _matrix(data, name, valid, reverse, channels, *, dtype=None):
     transposed = x.unflatten(-1, (d, d)).transpose(-1, -2).flatten(-2)
     if reverse is not None:
         transposed = torch.where((reverse >= 0)[:, None, None], transposed[reverse], x)
-    if not torch.allclose(x, transposed, atol=1e-6):
+    # H and H0 carry energy units. S and Sg are dimensionless.
+    atol = _HERMITIAN_ATOL_EV / _EV[_graph_unit(data)] if name.startswith("H") else 1e-6
+    if not torch.allclose(x, transposed, atol=atol):
         raise ValueError(f"{name} must be Hermitian across reverse periodic images")
     return (x + transposed) * .5
 

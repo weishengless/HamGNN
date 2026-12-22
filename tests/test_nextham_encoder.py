@@ -129,6 +129,36 @@ def test_spin_copy_tolerance_is_unit_independent(name, rows, base_ha, delta_ha, 
                     read(data)
 
 
+@pytest.mark.parametrize("name,row,offset,slot", [
+    ("Hon", 0, 1, 3),        # Onsite s-p.
+    ("Hoff", 2, 2, 4 * 14),  # p-s on image +1, reverse image -1 unchanged.
+])
+@pytest.mark.parametrize("skew_ha", [5e-8, 1e-7])
+def test_packed_h0_hermiticity_is_unit_independent(name, row, offset, slot, skew_ha):
+    from test_openmx_reference_packing import pack, payload
+
+    h0 = payload(reference=True)
+    h0[name][0][row][offset] = skew_ha
+    graph = pack(h0)
+    assert (graph[name + "0"][row, :, slot] == skew_ha).all()
+
+    encoder = OpenMXH0Encoder("2x0e+1o", nao_max=14)
+    fixed = OverlapReference(mode="fixed", coefficient=0.)
+    results = []
+    for unit, scale in (("Hartree", 1.), ("eV", HARTREE_TO_EV)):
+        data = graph.clone()
+        data.reference_unit = unit
+        for key in ("Hon0", "Hoff0", "Hon", "Hoff"):
+            data[key] = data[key].double() * scale
+        on, off = fixed.blocks(data)
+        averaged = on if name == "Hon" else off
+        assert averaged[row, 0, slot].item() == pytest.approx(.5 * skew_ha * scale)
+        results.append((encoder(data), OverlapReference().fit([data])))
+
+    torch.testing.assert_close(results[0][0], results[1][0])
+    assert results[0][1] == pytest.approx(results[1][1], abs=1e-12)
+
+
 def test_no_edges():
     data = _graph()
     data.edge_index = data.edge_index[:, :0]
