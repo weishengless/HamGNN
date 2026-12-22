@@ -33,6 +33,18 @@ def graph():
             torch.tensor([0.5, 0.8, 0.7, 0.9, 1.0], dtype=torch.double))
 
 
+def test_tensor_normalization_preserves_small_responses_and_large_signals(block):
+    # Row zero probes the Jacobian at the origin. Row one checks that a
+    # resolved tensor still gets its original RMS normalization.
+    x = torch.zeros(2, HIDDEN.dim, dtype=torch.double)
+    x[1] = 2.
+    x.requires_grad_()
+    tensors = block.norm_node(x)[:, HIDDEN.count("0e"):]
+    grad, = torch.autograd.grad(tensors[0].sum(), x)
+    torch.testing.assert_close(grad[0, HIDDEN.count("0e"):], torch.ones_like(tensors[0]))
+    torch.testing.assert_close(tensors[1], torch.full_like(tensors[1], 2. / (4. + 1e-5)**.5))
+
+
 def test_multihead_cutoff_softmax():
     logits = torch.tensor([[0., 0.], [0., 1.], [1000., 1000.], [1., 2.]])
     target = torch.tensor([0, 0, 0, 1])

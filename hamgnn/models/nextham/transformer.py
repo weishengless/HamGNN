@@ -60,7 +60,14 @@ class _IrrepLayerNorm(nn.Module):
             field = x[:, section].reshape(x.size(0), mul, ir.dim)
             if ir.is_scalar() and mul > 1:
                 field = field - field.mean(dim=1, keepdim=True)
-            scale = torch.rsqrt(field.square().mean(dim=(1, 2), keepdim=True) + 1e-5)
+            power = field.square().mean(dim=(1, 2), keepdim=True)
+            eps = 1e-5
+            scale = torch.rsqrt(power + eps)
+            if not ir.is_scalar():
+                # The two node normalizations can amplify a
+                # tiny residual by 1/eps per block. Blend the RMS
+                # gain toward one only where roundoff can dominate.
+                scale = scale + (1. - scale) * torch.exp(-power / eps)
             field = field * scale * self.weight[w:w + mul, None]
             if ir.is_scalar():
                 field = field + self.bias[b:b + mul, None]

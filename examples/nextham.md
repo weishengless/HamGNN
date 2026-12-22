@@ -109,6 +109,19 @@ existing collinear head predicts independent spin splitting and adds the
 reference once. It uses one spin-shared H0 as input in eV and returns the
 assembled Hamiltonian in the graph unit. Keep the head's `add_H0` disabled.
 
+The Transformer keeps centered normalization for invariant scalars. For
+each other irrep type in a row, let `v = mean(x²)` and `eps = 1e-5`.
+The usual RMS gain `s = 1 / sqrt(v + eps)` becomes
+`s + (1 - s) * exp(-v / eps)` before the learned weight. At zero the
+gain is one, so repeated normalizations no longer multiply roundoff in
+symmetry-forbidden channels by about 316 each. For `v` well above
+`eps` the original gain is recovered. This smooth interpolation uses
+the same invariant for all components and preserves position gradients.
+
+Earlier experimental weights still load, but predictions can change.
+Use the original revision for exact comparisons and revalidate any
+checkpoint before reuse.
+
 This variant targets collinear calculations without SOC. The upstream
 ABACUS SOC weights, four separate distance models, auxiliary trace objective
 and reciprocal-space subspace loss are outside this implementation. Store the
