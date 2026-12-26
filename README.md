@@ -887,6 +887,13 @@ Equal initial spin populations in a geometry-only input give zero moments.
 For a model trained with Néel order, pass its signed moments in atom order
 (for example, +3 and −3 on the two magnetic sublattices).
 
+##### Experimental NextHAM representation
+
+The [OpenMX example](examples/nextham.md) uses the same periodic collinear
+readout with an H0-conditioned equivariant Transformer. Run
+`python -m examples.nextham_smoke --steps 2` from a checkout to train on a
+synthetic Cr–I graph. This Python API leaves the YAML entry point unchanged.
+
 ### representation_nets.HamGNN_pre (Representation Network Parameters)
 | Parameter | Type | Description | Default/Recommended Value |
 |-----|-----|------|-------------|
