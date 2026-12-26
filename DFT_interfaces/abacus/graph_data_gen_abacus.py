@@ -30,7 +30,10 @@ from read_abacus import (
     select_structure_for_matrices,
 )
 from build_graph_from_coordinates import build_graph, compute_graph_difference, find_inverse_edge_index
-from h0_graph import check_h0lite_case, fast_h0_graph, inference_log, restore_cartesian_lattice
+from h0_graph import (
+    check_h0lite_case, fast_h0_graph, inference_log, restore_cartesian_lattice,
+    validate_export_frame,
+)
 from utils import *
 
 ################################ Input Parameters ##############################
@@ -762,6 +765,8 @@ def generate_graph(task: tuple) -> tuple:
         s_sparse = ABACUSHS(str(matrix_paths['s0']))
         if standalone or FAST_H0:
             check_h0lite_case(h0_sparse, s_sparse, INPUT_FILE_PATHS[idx])
+        if standalone:
+            validate_export_frame(h0_sparse.csr_file, INPUT_FILE_PATHS[idx])
     except Exception as e:
         print(
             f"Error resolving Hamiltonian or overlap matrices for scf_path={scf_path}: "

@@ -12,7 +12,7 @@ from build_graph_from_coordinates import (
     create_neighbor_list_and_vectors,
     get_radii_from_atomic_numbers,
 )
-from read_abacus import ry2ha
+from read_abacus import STRU, ry2ha
 
 H0LITE_FILES = ("h0rs1_nao.csr", "s0r_nao.csr")
 
@@ -68,6 +68,37 @@ def check_h0lite_case(h0, s0, input_file):
     for matrix, name in zip(matrices, H0LITE_FILES):
         if matrix.path.name != name or matrix.path.is_symlink():
             raise ValueError(f"Expected a regular H0Lite output named {name}: {matrix.path}")
+
+
+class _FrameGeometry(STRU):
+    """Read only geometry. Shell counts and valences come from the export log."""
+
+    def parse_orbitals(self, orbital_data):
+        # Orbital filenames need not encode their shell counts.
+        return 0
+
+    def _process_atomic_positions(self, fp, line):
+        if line.lower() not in ("direct", "cartesian"):
+            raise ValueError(f"Unsupported STRU coordinate mode {line!r}")
+        super()._process_atomic_positions(fp, line)
+
+
+def validate_export_frame(csr, input_file):
+    """An internally consistent H0/S0 archive can belong to an older frame."""
+    inp = Path(input_file)
+    match = re.search(r"^\s*stru_file\s+(\S+)", inp.read_text(), re.M | re.I)
+    stru = inp.parent / (match[1] if match else "STRU")
+    if match or stru.exists():
+        frame = _FrameGeometry(str(stru))
+    else:
+        # Older datasets can have a matching SCF log but no retained STRU.
+        scf = csr.path.parent / "running_scf.log"
+        if not scf.is_file():
+            raise FileNotFoundError(f"Cannot verify H0Lite frame without {stru} or {scf}")
+        frame = STRU(str(scf))
+    if not np.isfinite(frame.positions).all():
+        raise ValueError("Non-finite positions in the requested ABACUS frame")
+    frame.validate_csr_geometry(csr)
 
 
 def restore_cartesian_lattice(crystal, log, input_file):
