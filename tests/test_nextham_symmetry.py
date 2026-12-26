@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Full-depth checks that do not depend on an orbital rotation routine."""
+from copy import deepcopy
+
 import pytest
 import torch
 from torch_geometric.data import Data
@@ -95,3 +97,72 @@ def test_periodic_chain_spectrum_under_axis_cycle(precision):
         return torch.stack(spectra)
 
     torch.testing.assert_close(levels(cell), levels(cell[:, [2, 0, 1]]), rtol=0, atol=precision)
+
+
+def test_strained_iodine_axis_cycle_adamw(precision):
+    """PR #7, case A. Check the first onsite p shell across a real training step."""
+    model = _model(33713, 4.15, -.78, taper=dict(radii={53: 1.8}, width=.90))
+    initial_state = deepcopy(model.state_dict())
+    params = [p for p in model.parameters() if p.requires_grad and p.numel()]
+    axes = torch.eye(3, dtype=torch.long)
+    images = torch.cat((axes, -axes.flip(0)))  # reverse image i is 5 - i
+    cell = torch.diag(torch.tensor([3.125 + 2**-16, 3.125, 3.125]))
+    s = torch.zeros(26, 26)
+    s[0, 0] = 1.
+
+    # The first-s projector and identity are invariant. Build one analytic
+    # target for both orientations, including the tapered image reference.
+    target = torch.zeros(7, 2, 26, 26, dtype=torch.float64)
+    target[0] = -.78 * torch.eye(26, dtype=torch.float64)
+    target[0, :, 0, 0] += torch.tensor([-4.125 + .2, -4.125 - .2], dtype=torch.float64)
+    lengths = (images.double() @ cell.double()).norm(dim=1)
+    x = (3.6 - lengths) / .9
+    gate = x**3 * (10 - 15 * x + 6 * x**2)
+    target[1:, :, 0, 0] = (-.25 - .78 * .023) * gate[:, None]
+
+    def step(lattice):
+        model.load_state_dict(initial_state)
+        model.zero_grad(set_to_none=True)
+        graph = prepare_graphs(_iodine(lattice, images, s), torch.arange(6),
+                               torch.tensor([1.8]), 4.15, .90)
+        optimizer = torch.optim.AdamW(params, lr=1e-4, weight_decay=1e-4)
+
+        def predict():
+            h = continuous_collinear(*model, graph, torch.tensor([.67]), 1., exchange_mode="periodic")
+            assert torch.isfinite(h).all()
+            return h.reshape(7, 2, 26, 26).double()
+
+        before = predict()
+        (before - target).square().mean().backward()
+        assert all(p.grad is not None for p in params)
+        norm = torch.nn.utils.clip_grad_norm_(params, 1., error_if_nonfinite=True)
+        assert norm > 0
+        with torch.no_grad():
+            initial = torch.nn.utils.parameters_to_vector(params)
+            optimizer.step()
+            update = torch.nn.utils.parameters_to_vector(params) - initial
+            assert update.norm() > 0
+            onsite = torch.stack((before[0], predict()[0]))
+            return onsite.diagonal(dim1=-2, dim2=-1)[..., 3:6], update.double()
+
+    ref, delta = step(cell)
+    cycled, other = step(cell[:, [2, 0, 1]])
+    # New (px, py, pz) correspond to old (pz, px, py). C4 around the
+    # strained axis requires equal transverse entries for each spin.
+    aligned = cycled.roll(-1, dims=-1)
+    p = torch.stack((ref, aligned))
+    c = p[..., 1] - p[..., 2]
+    error = (ref - aligned).abs().amax(dim=(1, 2))
+    relative = (delta - other).norm() / delta.norm()
+    print(f"\n{cell.dtype} spin-mean C (meV, original/cycled × before/after): "
+          f"{(1000 * c.mean(-1)).tolist()}, max p shift (meV): {(1000 * error).tolist()}, "
+          f"relative AdamW step difference: {relative:.3g}")
+    assert torch.isfinite(relative)
+    if cell.dtype == torch.float32 and max(c.abs().max(), error.max()) > precision:
+        print("P1: transverse splitting or aligned p shift exceeds the 0.1 meV diagnostic.")
+    # The old FP32 normalization amplified C past 0.27 eV on this fixture.
+    # Guard against its return. Smaller shifts remain a tracked diagnostic,
+    # not a physical accuracy tolerance or a requirement to reproduce drift.
+    limit = 0.1 if cell.dtype == torch.float32 else precision  # eV
+    assert c.abs().max() < limit
+    assert error.max() < limit

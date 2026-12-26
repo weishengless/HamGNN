@@ -27,6 +27,41 @@ Identical channels would pass the reversal check alone. External graphs and
 moment arrays may legitimately give zero splitting. These checks measure
 implementation behavior. They cannot establish material accuracy.
 
+## Choosing FP32 for training
+
+The [five-seed CrOCl study](https://github.com/weishengless/HamGNN/pull/7#issuecomment-8074347427)
+supports opt-in FP32 **matrix fitting** with the four-layer representation
+(`trace_hidden=130`). It used per-structure masked MSE in eV², AdamW,
+gradient clipping at 1, and no AMP or TF32. The Adam + MAE example above
+only checks the interface. Elementwise MAE was more sensitive to small
+changes in the signs of residuals in repeated short runs.
+
+- At equal updates the port had lower mean development MAE than two-layer
+  R2 in all five pairs. R2 did better at equal training time. The port used
+  less peak GPU memory per rank. Try `edge_chunk_size=4096` first if it
+  fits. Smaller chunks can save memory at substantial cost in step time.
+- Check onsite and offsite errors separately. The lower overall MAE hid
+  [larger onsite errors](https://github.com/weishengless/HamGNN/issues/12).
+  No previously unseen test trajectories were available. Validate spectra,
+  occupations and spin splittings against independent labels before using
+  a checkpoint for band or dynamics calculations.
+- [Known FP32 sensitivity](https://github.com/weishengless/HamGNN/pull/7#discussion_r5012566445)
+  is most visible near initialization. Even a cyclic permutation of axes
+  can change aligned matrix entries and optimizer updates. Restoring the
+  same seed and data order does not guarantee repeatable local predictions.
+  Check multiple seeds and individual blocks, especially for fine spectra.
+
+Run the small six-image iodine regression on CPU to inspect the signed
+transverse p splitting, aligned p diagonals and actual AdamW updates.
+The test uses a promoted MSE reduction to isolate model arithmetic.
+It reports the 0.1 meV FP32 alert even when it passes. Its separate
+100 meV FP32 ceiling catches the large amplification seen before the
+normalization fix. That ceiling applies only to this synthetic regression.
+
+```bash
+python -m pytest -q -s tests/test_nextham_symmetry.py -k strained_iodine
+```
+
 ## Test a real graph
 
 Use a trusted OpenMX `graph_data.npz` built with
