@@ -128,3 +128,12 @@ class TestExportFrame(unittest.TestCase):
     def test_nonfinite_positions_are_not_a_match(self):
         self.s.write_text(stru("nan"))
         self.check_frame(False, "Non-finite positions")
+
+    def test_old_archive_using_scf_valences_still_checks_current_frame(self):
+        archive = self.out / "get_H0-v311-h0lite-provenance/run/running_h0lite.log"
+        archive.write_text(log(0.3).replace("valence electrons = 4\n", ""))
+        self.scf.write_text(log(0.3))
+        self.s.write_text(stru(0.3))
+        self.check_frame(True)
+        self.s.write_text(stru(0.4))
+        self.check_frame(False)

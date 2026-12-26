@@ -765,7 +765,13 @@ def generate_graph(task: tuple) -> tuple:
         s_sparse = ABACUSHS(str(matrix_paths['s0']))
         if standalone or FAST_H0:
             check_h0lite_case(h0_sparse, s_sparse, INPUT_FILE_PATHS[idx])
-        if standalone:
+        # Older v4 archives use SCF valences. The SCF log and matrices may
+        # agree with each other even after the requested STRU has changed.
+        if standalone or (
+            SKIP_DFT_HAMILTONIAN
+            and h0_sparse.csr_file.format_version == 'hcontainer-3.11'
+            and (Path(scf_path) / 'get_H0-v311-strict.json').is_file()
+        ):
             validate_export_frame(h0_sparse.csr_file, INPUT_FILE_PATHS[idx])
     except Exception as e:
         print(
