@@ -60,19 +60,24 @@ class _Checks(dict):
         self.check(name + "_non_hermiticity", _peak(x - x.mH), HERMITIAN_ATOL)
         return x.to(torch.complex128)
 
-    def eigenpairs(self, name, h, e, u, s=None):
+    def eigenpairs(self, name, h, e, u, s=None, *, original=False):
         su = u if s is None else s @ u
         residual = torch.linalg.vector_norm(h @ u - su * e.unsqueeze(-2), dim=-2)
         metric_norm = math.sqrt(u.size(-2)) if s is None else torch.linalg.matrix_norm(s)
         scale = torch.linalg.matrix_norm(h).unsqueeze(-1) + e.abs() * metric_norm
         scale = scale * torch.linalg.vector_norm(u, dim=-2)
-        # An exactly zero operator has a zero numerator and denominator.
-        defect = torch.where(scale == 0, residual, residual / scale)
-        self.check("normalized_residual", defect.amax(), label=name)
+        # Only an exact zero over zero has a defined zero defect here.
+        exact_zero = (scale == 0) & (residual == 0)
+        defect = float(torch.where(exact_zero, 0., residual / scale).amax())
+        self.check("normalized_residual", defect, label=name)
         gram = u.mH @ su
         gram.diagonal(dim1=-2, dim2=-1).sub_(1)
         key = "orthogonality" if s is None else "S_orthogonality"
-        self.check(key, _peak(gram), label=name)
+        orth = _peak(gram)
+        self.check(key, orth, label=name)
+        if original:
+            self.check("original_pencil_residual", defect, label=name)
+            self.check("original_pencil_S_orthogonality", orth, label=name)
 
     def solve(self, name, h):
         if h.size(-1) == 0:
@@ -266,7 +271,7 @@ class SpectralReference:
         white = torch.linalg.solve_triangular(self.lower, left.mH, upper=False).mH
         e, z = checks.solve(name, white)
         u = torch.linalg.solve_triangular(self.lower.mH, z, upper=True)
-        checks.eigenpairs(name, h, e, u, self.S)
+        checks.eigenpairs(name, h, e, u, self.S, original=True)
         return e, u
 
     def _row(self, e, overlap, checks, tags=None):
@@ -437,23 +442,25 @@ class SpectralReference:
                 raise ValueError(f"D3 changed up count from {self.ref.up} to {levels.up}")
         return edges
 
-    def _d5_rows(self, key, ranks, f, shift, rows, checks, *, exclude=False):
+    def _d5_rows(self, key, ranks, predicted, shift, rows, checks, *, exclude=False):
         """One low selection and its own high-tail control, including trivial ranks."""
         n = ranks["rank"]
         names = {}
         high_control = key == "s3" or self.ranks[key]["rank_sensitive"]
         for centered in ((False, True) if key == "s3" else (False,)):
             c = shift if centered else 0.
-            adjusted = _with_diagonal(f, -c)
+            reference = _with_diagonal(self.h0, c)
             for form in (("remove", "touch", "high") if high_control else ("remove", "touch")):
                 variant = form + ("_c" if centered else "")
                 name = key + "_" + variant + ("_exclude" if exclude else "")
                 names[variant] = name
                 keep = slice(0, self.dim - ranks["high_rank"]) if form == "high" else slice(n, None)
-                rr = torch.zeros_like(f)
-                rr[:, keep, keep] = adjusted[:, keep, keep]
-                hybrid = _with_diagonal(adjusted - rr if form == "touch" else rr, c)
-                operator = self.h0 + hybrid
+                # A mask on F-cI followed by +cI keeps the full prediction
+                # on selected entries and the shifted reference elsewhere.
+                outer, inner = ((predicted, reference) if form == "touch"
+                                else (reference, predicted))
+                operator = outer.clone()
+                operator[:, keep, keep] = inner[:, keep, keep]
                 e, z = checks.solve(name, operator)
                 self._physical_check(name, operator, e, z, checks, lowdin=True)
                 _, rows[name] = self._row(e, self.rotation.mH @ z, checks)
@@ -465,8 +472,10 @@ class SpectralReference:
         checks.check("F_non_hermiticity", _peak(f - f.mH))
         checks.relative("F_vs_X", _project(f, self.rotation), x)
         checks.check("shifted_F_ev", _peak(_with_diagonal(_with_diagonal(f, -shift), shift) - f), _EV)
-        e, z = checks.solve("Lowdin", self.h0 + f)
-        checks.eigenpairs("Lowdin", pred, e, self.lowdin @ z, self.S)
+        predicted = _project(pred, self.lowdin)
+        checks.check("lowdin_additive_ev", _peak(predicted - (self.h0 + f)), _EV)
+        e, z = checks.solve("Lowdin", predicted)
+        checks.eigenpairs("Lowdin", pred, e, self.lowdin @ z, self.S, original=True)
         low = self._matched("lowdin_vs_direct", e, self.rotation.mH @ z, direct, rows["D0"], checks)
         checks.compare("lowdin_vs_D0", low, d0, self.ref, self.window)
         raw_norm = float(torch.linalg.vector_norm(raw))
@@ -478,13 +487,13 @@ class SpectralReference:
             result["cutoffs"][key] = info
             info.update(raw=_shares(raw, info["rank"], checks),
                         lowdin=_shares(f, info["rank"], checks),
-                        rows=self._d5_rows(key, info, f, shift, rows, checks),
+                        rows=self._d5_rows(key, info, predicted, shift, rows, checks),
                         outcome_sensitive=None)
             alt = info["excluded"]
             if alt is not None:
                 alt.update(raw=_shares(raw, alt["rank"], checks),
                            lowdin=_shares(f, alt["rank"], checks),
-                           rows=self._d5_rows(key, alt, f, shift, rows, checks, exclude=True))
+                           rows=self._d5_rows(key, alt, predicted, shift, rows, checks, exclude=True))
                 info["sensitive_rows"] = [
                     form for form, name in info["rows"].items()
                     if _sensitive(rows[name], rows[alt["rows"][form]])
@@ -516,11 +525,14 @@ class SpectralReference:
         lo, hi = self.shift_ranks
         diag = _array(x.diagonal(dim1=-2, dim2=-1)).ravel()
         shift = float(diag[self.ref.order[lo:hi]].real.mean())
-        projected = _with_diagonal(x, self.e)
+        # Adding a large reference and nearly opposite error can destroy a
+        # small spin block. Check that identity, but solve the direct projection.
+        projected = _project(pred, self.u)
+        checks.check("D0_additive_ev", _peak(projected - _with_diagonal(x, self.e)), _EV)
         centered = _with_diagonal(_with_diagonal(x, -shift), self.e)
         checks.check("shifted_D0_ev", _peak(_with_diagonal(centered, shift) - projected), _EV)
         w, z = checks.solve("D0", projected)
-        checks.eigenpairs("D0", pred, w, self.u @ z, self.S)
+        checks.eigenpairs("D0", pred, w, self.u @ z, self.S, original=True)
         d0 = self._matched("D0_vs_direct", w, z, direct, row, checks)
         edges = states = errors = None
         if not self.ref.ambiguous:
