@@ -6,6 +6,9 @@ It keeps the existing OpenMX packer, orbital masks, PAO edge selection,
 exchange implementation, Hermitian projection and optional overlap reference.
 The standard YAML model and its checkpoints are unchanged.
 
+For held-out evaluation, checkpointing and optional reciprocal-space
+supervision, see [the single-device training example](nextham_training.md).
+
 ## Run a first calculation
 
 From a checkout in the HamGNN environment, run the two-layer example
@@ -153,12 +156,13 @@ symmetry-forbidden channels by about 316 each. For `v` well above
 `eps` the original gain is recovered. This smooth interpolation uses
 the same invariant for all components and preserves position gradients.
 
-Earlier experimental weights still load, but predictions can change.
-Use the original revision for exact comparisons and revalidate any
-checkpoint before reuse.
+Earlier bare state dictionaries still load, but predictions can change.
+Use the original revision for historical comparisons. The training example
+requires [explicit v1 migration](nextham_training.md#checkpoint-identity-and-migration).
 
 This variant targets collinear calculations without SOC. The upstream
-ABACUS SOC weights, four separate distance models, auxiliary trace objective
-and reciprocal-space subspace loss are outside this implementation. Store the
+ABACUS SOC weights, four separate distance models and auxiliary trace objective
+are outside this implementation. The training example adapts the subspace
+loss to joint collinear filling and a physical OpenMX overlap. Store the
 model configuration, orbital masks, saturation, taper, energy units and
 exchange convention alongside any weights you train.
