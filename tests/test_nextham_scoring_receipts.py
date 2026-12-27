@@ -171,3 +171,27 @@ def test_reject_duplicate_prediction_json_before_arrays(tmp_path):
     path.write_text('{"frame_id":"f0",' + path.read_text()[1:])
     with pytest.raises(ValueError, match="duplicate JSON key"):
         read_prediction(path)
+
+
+def test_frozen_synthetic_fixture_is_separate_and_replayable(tmp_path):
+    from examples.nextham_kpair_fixture import export_fixture
+    from hamgnn.models.nextham.score_receipt import select_record_sha256
+
+    out = tmp_path / "run"
+    pin = export_fixture(out)
+    receipt = out / "frozen/frames.jsonl"
+    assert checksum(receipt.read_bytes()) == pin
+    rows = [json.loads(line) for line in receipt.read_text().splitlines()]
+    assert len(rows) == 8 and all(row["input_status"] == "pinned" for row in rows)
+    assert sum(len(row["spectrum"]["points"]) for row in rows) == 9
+    for row in rows:
+        frame = dict(row, schema="nhg-frame-v1")
+        for point in row["spectrum"]["points"]:
+            selected = select_record_sha256(
+                receipt, receipt_sha256=pin, frame=frame, source=row, k_frac=point["k_frac"],
+                basis_id=row["basis_id"], occupied=row["spectrum"]["occupied"],
+                prediction_sha256=row["prediction_sha256"], label_sha256=row["label_sha256"])
+            file = out / "incoming" / row["frame_id"] / point["kpair"]
+            assert selected == json.loads(file.read_text())["record_sha256"]
+    with pytest.raises(FileExistsError):
+        export_fixture(out)

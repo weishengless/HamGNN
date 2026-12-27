@@ -65,7 +65,12 @@ def select_record_sha256(receipt, *, receipt_sha256, frame, source, k_frac, occu
             or spec.get("degeneracy_tol_ev") != degeneracy_tol_ev
             or not isinstance(spec.get("points"), list)):
         raise ValueError("score receipt does not match the requested sample or filling")
-    points = [p for p in spec["points"] if fractional_point(p.get("k_frac")) == expected["k_frac"]]
+    points = []
+    for point in spec["points"]:
+        if not isinstance(point, dict):
+            raise ValueError("invalid spectrum point in score receipt")
+        if fractional_point(point.get("k_frac")) == expected["k_frac"]:
+            points.append(point)
     if len(points) != 1:
         raise ValueError("missing or duplicate k point in score receipt")
     point, = points
