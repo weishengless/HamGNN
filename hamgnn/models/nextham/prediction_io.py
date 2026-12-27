@@ -1,0 +1,270 @@
+# SPDX-License-Identifier: GPL-3.0-only
+"""Non-pickled, no-clobber interchange for already reconstructed physical H."""
+from contextlib import contextmanager
+from dataclasses import dataclass
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+from tempfile import NamedTemporaryFile
+
+import numpy as np
+import torch
+from torch_geometric.data import Data
+
+from ..overlap_reference import _EV, _HERMITIAN_ATOL_EV, _check_unit
+from .geometry import FIELDS, masks, validated_geometry
+
+
+_FRAME = ("dataset_id", "panel", "parent_id", "frame_id", "split", "exposure",
+          "eligible_matrix", "eligible_spectrum", "reason_codes")
+_SOURCE = ("model_id", "seed_id", "checkpoint_id")
+_SCHEMA = "nhg-prediction-v1"
+_LAYOUT = dict(quantity="physical_H", spin_order=["up", "down"], layout="onsite_then_directed")
+_ORDER = "atom_then_ascending_openmx_slot"
+
+
+def identifier(value):
+    if not isinstance(value, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.+-]*", value):
+        raise ValueError("expected an anonymous identifier, without paths")
+    return value
+
+
+def frame_fields(row):
+    """Project an augmented nhg-frame-v1 row, never its private locators."""
+    if not isinstance(row, dict) or not set(_FRAME) <= row.keys():
+        raise ValueError("incomplete frame identity")
+    if (row.get("schema") != "nhg-frame-v1"
+            or row["panel"] not in ("synthetic", "no_impact", "impact", "external", "historical")
+            or row["split"] not in ("train", "val", "regression", "unassigned")
+            or row["exposure"] not in ("seen", "unseen", "unknown")
+            or type(row["eligible_matrix"]) is not bool or type(row["eligible_spectrum"]) is not bool
+            or not isinstance(row["reason_codes"], list)):
+        raise ValueError("invalid frame metadata or sealed test split")
+    for value in (row["dataset_id"], row["parent_id"], row["frame_id"], *row["reason_codes"]):
+        identifier(value)
+    return {key: row[key] for key in _FRAME}
+
+
+def source_fields(source):
+    if not isinstance(source, dict) or not set(_SOURCE) <= source.keys():
+        raise ValueError("missing model, seed or checkpoint identity")
+    return {key: identifier(source[key]) for key in _SOURCE}
+
+
+def _json_bytes(record):
+    return json.dumps(record, allow_nan=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def _digest(stream):
+    digest = hashlib.sha256()
+    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+        digest.update(chunk)
+    return digest.hexdigest()
+
+
+@contextmanager
+def new_file(path):
+    """Publish a complete file in one same-filesystem link, never replacing a name."""
+    path = Path(path)
+    with NamedTemporaryFile(dir=path.parent, mode="w+b") as stream:
+        yield stream
+        stream.flush()
+        os.fsync(stream.fileno())
+        os.link(stream.name, path)
+
+
+def write_pair(path, metadata, arrays):
+    """The JSON is the commit marker. An orphan NPZ cannot be read or overwritten."""
+    path = Path(path)
+    if path.suffix != ".json":
+        raise ValueError("expected a .json sidecar path")
+    if os.path.lexists(path):
+        raise FileExistsError(path)
+    if any(array.dtype.hasobject for array in arrays.values()):
+        raise ValueError("object arrays are forbidden")
+    with new_file(path.with_suffix(".npz")) as stream:
+        np.savez(stream, **arrays)
+        stream.seek(0)
+        payload = dict(metadata, npz_sha256=_digest(stream))
+        # Catch metadata corruption as well as mismatched binary files.
+        if metadata["schema"] == _SCHEMA:
+            payload["record_sha256"] = hashlib.sha256(_json_bytes(payload)).hexdigest()
+        encoded = _json_bytes(payload)
+    with new_file(path) as stream:
+        stream.write(encoded + b"\n")
+    return payload
+
+
+def _arrays(path, meta):
+    with path.with_suffix(".npz").open("rb") as stream:
+        if _digest(stream) != meta.get("npz_sha256"):
+            raise ValueError("NPZ SHA-256 mismatch")
+        stream.seek(0)
+        with np.load(stream, allow_pickle=False) as archive:
+            names = set(archive.files)
+            required = {"H", "mask", *FIELDS}
+            if (len(names) != len(archive.files) or not required <= names
+                    or names - required - {"cell", "atom_ids"}):
+                raise ValueError("unexpected prediction array names")
+            return {k: torch.from_numpy(archive[k]) for k in names}
+
+
+def _array_digest(arrays):
+    digest = hashlib.sha256()
+    for name, value in sorted(arrays.items()):
+        array = np.ascontiguousarray(value)
+        digest.update(_json_bytes([name, str(array.dtype), array.shape]))
+        digest.update(array.tobytes())
+    return digest.hexdigest()
+
+
+def basis_id(data):
+    """Fingerprint the basis in the actual (possibly label-aligned) row order."""
+    return "openmx-" + _array_digest(dict(z=data.z, slots=data.reference_orbitals))
+
+
+def physical_geometry(graph):
+    data = validated_geometry(graph)
+    ids = getattr(graph, "atom_ids", None)
+    if ids is not None:
+        if (not torch.is_tensor(ids) or ids.dtype != torch.long or ids.shape != data.z.shape
+                or len(ids.unique()) != len(ids)):
+            raise ValueError("expected unique int64 atom_ids in atom order")
+        data.atom_ids = ids.detach().cpu()
+    return data
+
+
+def _checked_mask(data, h, unit):
+    _check_unit(unit)
+    n, width = data.reference_orbitals.shape
+    mask = torch.cat(masks(data)).flatten(1)
+    if h.dtype not in (torch.float32, torch.float64) or h.shape != (len(mask), 2, width**2):
+        raise ValueError("expected real physical H [N+E,2,nao_max**2]")
+    if not torch.isfinite(h).all() or h.masked_select(~mask[:, None]).count_nonzero():
+        raise ValueError("expected finite predictions with zero padding")
+    reverse = torch.cat((torch.arange(n), n + data.inv_edge_idx))
+    transposed = h[reverse].unflatten(-1, (width, width)).mT.flatten(-2)
+    if not torch.allclose(h, transposed, atol=_HERMITIAN_ATOL_EV / _EV[unit]):
+        raise ValueError("physical H must be Hermitian across reverse images")
+    return mask
+
+
+def _native_fields(source):
+    execution = source.get("execution")
+    if (not isinstance(execution, dict)
+            or any(execution.get(k) is not False for k in
+                   ("grouped", "orbital_maps", "amp", "tf32", "retain_activations"))
+            or execution.get("dtype") not in ("torch.float32", "torch.float64")
+            or not re.fullmatch(r"(cpu|cuda)(:[0-9]+)?", str(execution.get("device")))
+            or "chunk_size" not in execution
+            or (execution["chunk_size"] is not None and
+                (type(execution["chunk_size"]) is not int or execution["chunk_size"] < 1))):
+        raise ValueError("expected a native execution record")
+    c = source.get("coefficient_ev")
+    if type(c) not in (int, float) or not math.isfinite(c):
+        raise ValueError("missing reference coefficient")
+    fields = ("grouped", "orbital_maps", "amp", "tf32", "retain_activations",
+              "dtype", "device", "chunk_size")
+    return dict(model_semantics=source["model_semantics"], coefficient_ev=c,
+                execution={k: execution[k] for k in fields})
+
+
+def _store(path, graph, h, frame, source, unit, **origin):
+    identity = dict(**frame_fields(frame), **source_fields(source))
+    data = physical_geometry(graph)
+    h = torch.as_tensor(h).detach().cpu()
+    mask = _checked_mask(data, h, unit)
+    arrays = {k: data[k].numpy() for k in (*FIELDS, "cell", "atom_ids") if k in data}
+    meta = dict(schema=_SCHEMA, **identity, **_LAYOUT, **origin, unit=unit,
+                length_unit="Bohr", orbital_order=_ORDER, basis_id=basis_id(data),
+                geometry_sha256=_array_digest(arrays))
+    return write_pair(path, meta, dict(arrays, mask=mask.numpy(), H=h.numpy()))
+
+
+def write_prediction(path, graph, h, *, frame, provenance):
+    """Save the native output of NextHAMPredictor in the graph's energy unit."""
+    from ..overlap_reference import _graph_unit
+
+    return _store(path, graph, h, frame, provenance, _graph_unit(graph),
+                  origin="nextham-v2", **_native_fields(provenance))
+
+
+def import_physical_h(path, graph, h, *, frame, source, unit, spin_order, layout, quantity):
+    """Import a physical R2 or other external prediction without any reconstruction."""
+    if dict(spin_order=spin_order, layout=layout, quantity=quantity) != _LAYOUT:
+        raise ValueError("expected physical_H, onsite_then_directed, up then down")
+    return _store(path, graph, h, frame, source, unit, origin="external-physical")
+
+
+@dataclass
+class Prediction:
+    metadata: dict
+    geometry: Data
+    h: torch.Tensor
+
+
+def read_prediction(path, *, frame=None, source=None):
+    """Check the complete pair, optionally against an independent join key."""
+    path = Path(path)
+    if path.suffix != ".json":
+        raise ValueError("read the completed JSON sidecar")
+    meta = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(meta, dict) or meta.get("schema") != _SCHEMA:
+        raise ValueError("unknown prediction format")
+    digest = meta.pop("record_sha256", None)
+    if digest != hashlib.sha256(_json_bytes(meta)).hexdigest():
+        raise ValueError("prediction record SHA-256 mismatch")
+    meta["record_sha256"] = digest
+    if (meta.get("orbital_order") != _ORDER or meta.get("length_unit") != "Bohr"
+            or any(meta.get(k) != v for k, v in _LAYOUT.items())):
+        raise ValueError("incompatible physical H layout")
+    if meta.get("origin") == "nextham-v2":
+        _native_fields(meta)
+    elif meta.get("origin") != "external-physical":
+        raise ValueError("unknown prediction origin")
+    actual = frame_fields(dict(meta, schema="nhg-frame-v1"))
+    provenance = source_fields(meta)
+    if frame is not None and actual != frame_fields(frame):
+        raise ValueError("prediction and label frame identity mismatch")
+    if source is not None and provenance != source_fields(source):
+        raise ValueError("prediction source mismatch")
+    arrays = _arrays(path, meta)
+    h, mask = arrays.pop("H"), arrays.pop("mask")
+    data = physical_geometry(Data(**arrays))
+    if meta.get("geometry_sha256") != _array_digest(arrays) or meta.get("basis_id") != basis_id(data):
+        raise ValueError("geometry or basis identity mismatch")
+    if mask.dtype != torch.bool or not torch.equal(mask, _checked_mask(data, h, meta.get("unit"))):
+        raise ValueError("prediction mask disagrees with active slots")
+    return Prediction(meta, data, h)
+
+
+def fractional_point(point):
+    if (not isinstance(point, (tuple, list)) or len(point) != 3
+            or any(type(x) not in (int, float) or not math.isfinite(x) for x in point)):
+        raise ValueError("expected three finite fractional k coordinates")
+    return [float(x) for x in point]
+
+
+def write_kpair(path, target, prediction, overlap, *, frame, source, occupied, k_frac, basis_id):
+    """Publish one explicit nhg-kpair-v1 sample, already in eV with physical S."""
+    fields = frame_fields(frame)
+    if not fields["eligible_spectrum"]:
+        raise ValueError("frame is ineligible for spectral export")
+    dim = overlap.size(0)
+    if type(occupied) is not int or not 0 < occupied < 2 * dim:
+        raise ValueError("invalid joint occupied count")
+    arrays = {}
+    for name, x, shape in (("H_ref", target, (2, dim, dim)), ("H_pred", prediction, (2, dim, dim)),
+                           ("S", overlap, (dim, dim))):
+        if (x.dtype not in (torch.float64, torch.complex128) or x.shape != shape
+                or not torch.isfinite(x).all() or not torch.allclose(x, x.mH, rtol=1e-9, atol=1e-9)):
+            raise ValueError(f"invalid kpair {name}")
+        arrays[name] = x.detach().resolve_conj().cpu().numpy()
+    identity = {k: fields[k] for k in ("panel", "parent_id", "frame_id", "split")}
+    meta = dict(schema="nhg-kpair-v1", **identity, **source_fields(source),
+                k_frac=fractional_point(k_frac), occupied=occupied, unit="eV",
+                spin_order=["up", "down"], phase="+2pi", basis_id=identifier(basis_id))
+    return write_pair(path, meta, arrays)
