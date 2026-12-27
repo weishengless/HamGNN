@@ -1,0 +1,34 @@
+# One-device C200 pilot. Paths are relative to the working directory.
+# Replace the paths and check orbital slots, PAO radii and the joint filling.
+npz: graphs.txt
+split: split.npz
+radii: radii.npy
+moments: signed_moments.npy
+cutoff: 18.0
+width: 1.0
+saturation: 1.0
+coefficient_ev: -12.0
+model:
+  trace_hidden: 130
+  edge_chunk_size: 256
+
+seed: 2026121601
+epochs: 2
+structures_per_step: 4
+lr: 0.001
+lr_floor: 0.0001
+warmup_steps: 384
+cosine: true
+weight_decay: 0.0001
+validate_every: 1
+
+# Joint spin filling at one fractional k. Only validation needs physical S
+# for the baseline. Set occupied to null to disable all spectral calculations.
+occupied: 864
+kpoint: [0., 0., 0.]
+conduction: 0
+degeneracy_tol: 1.0e-8
+frontier: 8
+# First measure the matrix-only baseline. For a separate pilot change
+# frontier to 0.0001 below, keeping the top-level window size fixed.
+weights: {pp: 0., qq: 0., pq: 0., frontier: 0.}
