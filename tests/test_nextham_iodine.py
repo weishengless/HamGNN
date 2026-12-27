@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Four-layer execution checks at fixed orientation, separate from the axis-cycle test."""
+import json
 import math
 
 import numpy as np
@@ -16,7 +17,7 @@ class TimingReached(Exception):
     pass
 
 
-def _fixture(root, radius):
+def _fixture(root, radius, *, spin_length=.67):
     # Keep the six-image geometry fixed. Use the trainer's single PAO
     # envelope for both its input and the synthetic offsite target.
     axes = torch.eye(3, dtype=torch.long)
@@ -25,7 +26,7 @@ def _fixture(root, radius):
     projector = torch.zeros(26, 26)
     projector[0, 0] = 1.
     graph = _iodine(cell, images, projector)
-    graph.spin_length = torch.tensor([.67])
+    graph.spin_length = torch.tensor([spin_length])
     graph.spin_vec = torch.tensor([[0., 0., 1.]])
     target = torch.zeros(7, 2, 26, 26, dtype=torch.double)
     target[0] = -.78 * torch.eye(26, dtype=torch.double)
@@ -43,10 +44,7 @@ def _fixture(root, radius):
                         model=dict(edge_chunk_size=256, trace_hidden=128))
 
 
-@pytest.mark.parametrize("radius", [1.8, 2.075], ids=["positive", "stress"])
-def test_iodine_grouped_benchmark_requires_parity(tmp_path, monkeypatch, request, radius):
-    # Different reductions can change which side of a limit a stressed
-    # graph falls on. Check the measured decision, without requiring drift.
+def _cpu_fp32(monkeypatch, request):
     for name in ("WORLD_SIZE", "SLURM_STEP_NUM_TASKS", "OMPI_COMM_WORLD_SIZE", "PMI_SIZE"):
         monkeypatch.delenv(name, raising=False)
     threads, dtype = torch.get_num_threads(), torch.get_default_dtype()
@@ -54,6 +52,13 @@ def test_iodine_grouped_benchmark_requires_parity(tmp_path, monkeypatch, request
     request.addfinalizer(lambda: torch.set_default_dtype(dtype))
     torch.set_num_threads(1)
     torch.set_default_dtype(torch.float32)
+
+
+@pytest.mark.parametrize("radius", [1.8, 2.075], ids=["positive", "stress"])
+def test_iodine_grouped_benchmark_requires_parity(tmp_path, monkeypatch, request, radius):
+    # Different reductions can change which side of a limit a stressed
+    # graph falls on. Check the measured decision, without requiring drift.
+    _cpu_fp32(monkeypatch, request)
     cfg = _fixture(tmp_path, radius)
     source = tmp_path / "initial.pt"
     events, calls, native = [], [], []
@@ -106,6 +111,17 @@ def test_iodine_grouped_benchmark_requires_parity(tmp_path, monkeypatch, request
 
 def _check_decision(events, outcome, *, positive):
     parity, = [row for event, row in events if event == "parity"]
+    passed = _passes_limits(parity)
+    if positive:
+        assert passed, parity
+    if passed:
+        assert isinstance(outcome, TimingReached)
+    else:
+        assert isinstance(outcome, RuntimeError)
+        assert "candidate failed numerical comparison" in str(outcome)
+
+
+def _passes_limits(parity):
     limits = dict(h_max_ha=5e-5, loss_relative=1e-4, gradient_relative=1e-3, update_relative=.005)
     assert parity["limits"] == limits and parity["errors"].keys() == limits.keys()
     grads = parity["gradient_by_module"]
@@ -114,10 +130,45 @@ def _check_decision(events, outcome, *, positive):
     assert parity["errors"]["gradient_relative"] == max(grads.values())
     passed = all(parity["errors"][k] <= limit for k, limit in limits.items())
     assert parity["passed"] == passed
-    if positive:
-        assert passed, parity
+    return passed
+
+
+def test_iodine_maps_only_timing_follows_measured_parity(tmp_path, monkeypatch, request, capsys):
+    # Only the initial moment changes. Keep the geometry, labels and +z axis
+    # fixed, and let the real benchmark choose whether timing is allowed.
+    _cpu_fp32(monkeypatch, request)
+    cfg = _fixture(tmp_path, 2.075, spin_length=.25)
+    path = tmp_path / "initial.pt"
+    with torch.random.fork_rng(devices=[]), torch.jit.optimized_execution(False):
+        train._prepare_device("cpu", cfg.seed)
+        data, meta = train._data_and_meta(cfg)
+        for i in (0, 1):
+            assert data.prepare(i).moments.tolist() == [.25]
+        model = train.make_model(data, cfg)
+        train._save(path, meta=meta, epoch=0, model=model.state_dict())
+        original, rng = path.read_bytes(), torch.get_rng_state()
+        refused = False
+        try:
+            bench.benchmark(cfg, path, orbital_maps=True, repeats=3)
+        except RuntimeError as exc:
+            if "candidate failed numerical comparison" not in str(exc):
+                raise
+            refused = True
+        # Even a successful comparison cannot authorize the next training step.
+        policy = train._training_execution(model, orbital_maps=True)
+        assert policy["requested"]["orbital_maps"] and not policy["orbital_maps"]
+        assert not hasattr(model[1], "_orbital_maps")
+        assert path.read_bytes() == original and torch.equal(torch.get_rng_state(), rng)
+    rows = [json.loads(s) for s in capsys.readouterr().out.splitlines() if s.startswith("{")]
+    setup, parity = rows[:2]
+    native = dict(rows_per_chunk=7, chunks=1, replay=True, grouped=False, orbital_maps=False)
+    assert setup["native_schedule"] == native
+    assert setup["candidate_schedule"] == dict(native, orbital_maps=True)
+    assert setup["candidate"]["chunk_size"] == setup["native_chunk_size"] == 256
+    assert 0 < parity["native_update_norm"] < math.inf
+    passed = _passes_limits(parity)
+    assert refused == (not passed)
+    expected = ["benchmark", "parity"] + (["native", "candidate"] if passed else [])
+    assert [r["event"] for r in rows] == expected
     if passed:
-        assert isinstance(outcome, TimingReached)
-    else:
-        assert isinstance(outcome, RuntimeError)
-        assert "candidate failed numerical comparison" in str(outcome)
+        assert all(len(r["seconds"]) == 3 and min(r["seconds"]) > 0 for r in rows[2:])

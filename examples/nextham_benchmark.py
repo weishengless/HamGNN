@@ -204,11 +204,11 @@ def _compare_and_time(model, item, cfg, lr, options, repeats, alignment):
         raise RuntimeError("candidate failed numerical comparison, see parity event")
     if repeats < 3:
         _log("diagnostic", timed=False, reason="timing requires at least three paired repetitions")
-        return
-    ref, timed = _measure_pair(model, item, cfg, repeats, options)
-    _log("native", loss_ev2=native["loss"], preclip_norm=native["norm"], **ref)
-    _log("candidate", loss_ev2=candidate["loss"], preclip_norm=candidate["norm"],
-         native_over_candidate=ref["median_seconds"] / timed["median_seconds"], **timed)
+    else:
+        ref, timed = _measure_pair(model, item, cfg, repeats, options)
+        _log("native", loss_ev2=native["loss"], preclip_norm=native["norm"], **ref)
+        _log("candidate", loss_ev2=candidate["loss"], preclip_norm=candidate["norm"],
+             native_over_candidate=ref["median_seconds"] / timed["median_seconds"], **timed)
     if alignment:
         configure_execution(model, **options)
         _log("alignment", **_alignment(model, item, cfg))
