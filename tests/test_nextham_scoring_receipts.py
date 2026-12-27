@@ -195,3 +195,41 @@ def test_frozen_synthetic_fixture_is_separate_and_replayable(tmp_path):
             assert selected == json.loads(file.read_text())["record_sha256"]
     with pytest.raises(FileExistsError):
         export_fixture(out)
+
+
+@pytest.mark.parametrize("negative_zero", [True, False])
+def test_signed_zero_selects_the_frozen_representation(tmp_path, negative_zero):
+    from hamgnn.models.nextham.score_receipt import select_record_sha256
+
+    plus = [.25, 0., 0.]
+    spellings = [[-.25, 0., 0.], [-x for x in plus]]
+    row = krow(tmp_path, occupied=2, kpoints=[plus, spellings[negative_zero]])
+    point = row["spectrum"]["points"][1]
+    receipt = tmp_path / "trusted.jsonl"
+    original = (json.dumps(row) + "\n").encode()
+    receipt.write_bytes(original)
+    args = dict(frame=FRAME, source=R2, occupied=2, basis_id=row["basis_id"],
+                prediction_sha256=row["prediction_sha256"], label_sha256=row["label_sha256"])
+
+    def select(k, pin=checksum(original)):
+        return select_record_sha256(receipt, receipt_sha256=pin, k_frac=k, **args)
+
+    for k in spellings:
+        assert select(k) == point["record_sha256"]
+    assert receipt.read_bytes() == original
+    for k in ([-.251, 0., 0.], [-.25, False, 0.], [-.25, 0., float("nan")]):
+        with pytest.raises(ValueError):
+            select(k)
+    for pin in ("0" * 64, "bad"):
+        with pytest.raises(ValueError):
+            select(spellings[0], pin)
+    other = dict(point, k_frac=spellings[not negative_zero])
+    row["spectrum"]["points"].append(other)
+    receipt.write_text(json.dumps(row))
+    with pytest.raises(ValueError, match="duplicate k"):
+        select(spellings[0], checksum(receipt.read_bytes()))
+    # Changing the spelling inside the score also requires a new record digest.
+    row["spectrum"]["points"] = [other]
+    receipt.write_text(json.dumps(row))
+    with pytest.raises(ValueError, match="record digest"):
+        select(point["k_frac"], checksum(receipt.read_bytes()))

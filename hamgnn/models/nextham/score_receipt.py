@@ -74,6 +74,9 @@ def select_record_sha256(receipt, *, receipt_sha256, frame, source, k_frac, occu
     if len(points) != 1:
         raise ValueError("missing or duplicate k point in score receipt")
     point, = points
+    # Equal coordinates can have different JSON bytes (+0.0 and -0.0).
+    # Authenticate the representation selected from the pinned score.
+    expected["k_frac"] = point["k_frac"]
     expected["npz_sha256"] = checked_sha256(point.get("npz_sha256"))
     digest = checked_sha256(point.get("record_sha256"))
     if record_digest(expected) != digest:
