@@ -233,3 +233,20 @@ def test_signed_zero_selects_the_frozen_representation(tmp_path, negative_zero):
     receipt.write_text(json.dumps(row))
     with pytest.raises(ValueError, match="record digest"):
         select(point["k_frac"], checksum(receipt.read_bytes()))
+
+
+def test_exact_selection_never_rounds_an_integer_into_another_point(tmp_path):
+    from hamgnn.models.nextham.score_receipt import select_record_sha256
+
+    row = krow(tmp_path, occupied=2, kpoints=[[2.**53, 0., 0.]])
+    receipt = tmp_path / "trusted.jsonl"
+    receipt.write_text(json.dumps(row))
+    args = dict(frame=FRAME, source=R2, occupied=2, basis_id=row["basis_id"],
+                prediction_sha256=row["prediction_sha256"], label_sha256=row["label_sha256"],
+                receipt_sha256=checksum(receipt.read_bytes()))
+    point, = row["spectrum"]["points"]
+    assert select_record_sha256(receipt, k_frac=[2**53, 0, 0], **args) == point["record_sha256"]
+    with pytest.raises(ValueError, match="k point"):
+        select_record_sha256(receipt, k_frac=[2**53 + 1, 0, 0], **args)
+    with pytest.raises(ValueError, match="fractional k"):
+        select_record_sha256(receipt, k_frac=[10**400, 0, 0], **args)

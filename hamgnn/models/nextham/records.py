@@ -105,9 +105,15 @@ def record_digest(fields):
 
 def fractional_point(point):
     if (not isinstance(point, (tuple, list)) or len(point) != 3
-            or any(type(x) not in (int, float) or not math.isfinite(x) for x in point)):
+            or any(type(x) not in (int, float) for x in point)):
         raise ValueError("expected three finite fractional k coordinates")
-    return [float(x) for x in point]
+    try:
+        coordinates = [float(x) for x in point]
+    except OverflowError as error:
+        raise ValueError("fractional k coordinate exceeds floating-point range") from error
+    if not all(map(math.isfinite, coordinates)):
+        raise ValueError("expected three finite fractional k coordinates")
+    return coordinates
 
 
 def pinned_bytes(path, expected_sha256):

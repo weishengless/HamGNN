@@ -124,6 +124,8 @@ def _label_fingerprint(graph):
     values = {k: _array(_tensor(graph, k)) for k in
               (*FIELDS, "atom_ids", "cell", "Hon", "Hoff", "Son", "Soff") if k in graph}
     values["unit"] = np.frombuffer(_graph_unit(graph).encode("ascii"), dtype=np.uint8)
+    if "label_exposure" in graph:
+        values["label_exposure"] = np.frombuffer(graph.label_exposure.encode("ascii"), dtype=np.uint8)
     return array_digest(values)
 
 

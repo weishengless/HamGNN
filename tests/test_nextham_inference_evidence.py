@@ -340,3 +340,21 @@ def test_fresh_a14_label_registration_cannot_override_exposure(tmp_path, tag):
     with pytest.raises(ValueError, match="label_exposure"):
         score_prediction(path, labels, frame=frame, occupied=51, kpair_dir=pairs)
     assert not pairs.exists()
+
+
+def test_removing_a_verified_label_tag_is_not_legacy_input(tmp_path):
+    row, h = inputs(tmp_path)
+    archive = tmp_path / "l.npz"
+    with np.load(archive, allow_pickle=True) as data:
+        labels = data["graph"].item()[0]
+    labels.label_exposure = FRAME["exposure"]
+    np.savez(archive, graph={0: labels})
+    row["labels_sha256"] = sha(archive)
+    files = registered(tmp_path, row)
+    packet = files.load_inputs(FRAME)
+    path = tmp_path / "p.json"
+    store(path, packet.graph, h, inputs=packet)
+    verified = files.load_labels(FRAME)
+    del verified.graph["label_exposure"]
+    with pytest.raises(ValueError, match="label evidence"):
+        score_prediction(path, verified, frame=FRAME)

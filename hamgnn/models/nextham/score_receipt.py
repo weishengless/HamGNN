@@ -69,7 +69,9 @@ def select_record_sha256(receipt, *, receipt_sha256, frame, source, k_frac, occu
     for point in spec["points"]:
         if not isinstance(point, dict):
             raise ValueError("invalid spectrum point in score receipt")
-        if fractional_point(point.get("k_frac")) == expected["k_frac"]:
+        fractional_point(point.get("k_frac"))
+        # Compare the validated numbers directly, before any lossy int-to-float conversion.
+        if tuple(point["k_frac"]) == tuple(k_frac):
             points.append(point)
     if len(points) != 1:
         raise ValueError("missing or duplicate k point in score receipt")
