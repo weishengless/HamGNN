@@ -10,11 +10,12 @@ import torch
 from ...utils.constants import au2ang
 from ..overlap_reference import _graph_unit, _tensor
 from .band_edges import band_edges
-from .prediction_io import (array_digest, basis_id, fractional_point, frame_fields,
+from .prediction_io import (array_digest, basis_id, frame_fields,
                             physical_blocks_ev, physical_geometry, read_prediction, source_fields,
                             write_kpair)
 from .reciprocal import assemble_pair
-from .records import check_graph_identity
+from .records import check_graph_identity, fractional_point
+from .score_receipt import check_export_tolerance
 from .subspace import SubspaceReference
 
 
@@ -106,7 +107,7 @@ def _matrix(data, error, active):
     return result
 
 
-def _spectrum(data, labels, target, predicted, frame, source, occupied, kpoints, tol, strict, out):
+def _spectrum(data, target, predicted, frame, receipt, occupied, kpoints, tol, strict, out):
     if occupied is None:
         if kpoints is not None or strict or out is not None:
             raise ValueError("explicit occupied count required for spectra")
@@ -118,13 +119,11 @@ def _spectrum(data, labels, target, predicted, frame, source, occupied, kpoints,
     mesh = [[0., 0., 0.]] if kpoints is None else [fractional_point(k) for k in kpoints]
     if not mesh or len(set(map(tuple, mesh))) != len(mesh):
         raise ValueError("supply one or more distinct k points")
-    if not frame["eligible_spectrum"] or not all(k in labels for k in ("Son", "Soff")):
+    if not frame["eligible_spectrum"] or not all(k in data for k in ("Son", "Soff")):
         reason = "ineligible" if not frame["eligible_spectrum"] else "missing_physical_S"
         if strict or out is not None:
             raise ValueError(f"spectral calculation unavailable: {reason}")
         return dict(status="unavailable", reason=reason, occupied=occupied)
-    for name in ("Son", "Soff"):
-        data[name] = _tensor(labels, name).detach().cpu()
     if out is not None:
         out = Path(out)
         out.mkdir(parents=True, exist_ok=False)
@@ -143,9 +142,12 @@ def _spectrum(data, labels, target, predicted, frame, source, occupied, kpoints,
                      edge_rmse_ev=None if edge.loss is None else math.sqrt(edge.loss.item()))
         if out is not None:
             file = out / f"k{index:04d}.json"
-            header = write_kpair(file, href, hpred, overlap, frame=frame, source=source,
-                                 k_frac=k, occupied=occupied, basis_id=basis_id(data))
-            point.update(kpair=file.name, npz_sha256=header["npz_sha256"])
+            header = write_kpair(file, href, hpred, overlap, frame=frame, source=receipt,
+                                 k_frac=k, occupied=occupied, basis_id=receipt["basis_id"],
+                                 label_sha256=receipt["label_sha256"], degeneracy_tol_ev=tol,
+                                 prediction_sha256=receipt["prediction_sha256"])
+            point.update(kpair=file.name, npz_sha256=header["npz_sha256"],
+                         record_sha256=header["record_sha256"])
         points.append(point)
         del href, hpred, overlap, ref
     return dict(status="ok", occupied=occupied, degeneracy_tol_ev=tol, points=points)
@@ -155,6 +157,8 @@ def _spectrum(data, labels, target, predicted, frame, source, occupied, kpoints,
 def score_prediction(path, labels, *, frame, source=None, occupied=None, kpoints=None,
                      degeneracy_tol=1e-8, strict_spectrum=False, kpair_dir=None):
     """Read and match a committed prediction. All reported energy errors are in eV."""
+    if kpair_dir is not None:
+        check_export_tolerance(degeneracy_tol)
     identity = frame_fields(frame)
     if not identity["eligible_matrix"]:
         raise ValueError("frame is ineligible for matrix scoring")
@@ -175,15 +179,19 @@ def score_prediction(path, labels, *, frame, source=None, occupied=None, kpoints
     _, target, label_error = physical_blocks_ev(data, torch.cat(blocks), _graph_unit(labels))
     data.reference_unit = "eV"
     matrix = _matrix(data, predicted - target, active)
-    spectrum = _spectrum(data, labels, target, predicted, frame, prediction.metadata, occupied,
-                         kpoints, degeneracy_tol, strict_spectrum, kpair_dir)
-    # Bind model comparisons to identical ordered geometry and target operands.
-    operands = {k: data[k] for k in data.keys() if k not in ("Hon", "Hoff", "reference_unit")}
-    return dict(schema="nhg-score-v1", **identity, **source_fields(prediction.metadata),
-                basis_id=basis_id(data), prediction_sha256=prediction.metadata["record_sha256"],
-                label_sha256=array_digest(dict(operands, H_ev=target)),
-                pre_projection_max_abs_ev=dict(prediction=pred_error, label=label_error),
-                matrix=matrix, spectrum=spectrum)
+    if occupied is not None and identity["eligible_spectrum"] and all(k in labels for k in ("Son", "Soff")):
+        for name in ("Son", "Soff"):
+            data[name] = _tensor(labels, name).detach().cpu()
+    # Bind the label order and physical S before publishing even the first k point.
+    operands = {k: data[k] for k in data.keys() if k != "reference_unit"}
+    receipt = dict(schema="nhg-score-v1", **identity, **source_fields(prediction.metadata),
+                   basis_id=basis_id(data), prediction_sha256=prediction.metadata["record_sha256"],
+                   label_sha256=array_digest(dict(operands, H_ev=target)),
+                   pre_projection_max_abs_ev=dict(prediction=pred_error, label=label_error),
+                   matrix=matrix)
+    receipt["spectrum"] = _spectrum(data, target, predicted, frame, receipt, occupied, kpoints,
+                                    degeneracy_tol, strict_spectrum, kpair_dir)
+    return receipt
 
 
 _AVERAGED = ("mean_error_ev", "mae_ev", "rmse_ev", "max_abs_ev", "p95_abs_ev")

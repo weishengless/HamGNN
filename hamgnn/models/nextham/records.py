@@ -2,6 +2,8 @@
 """Shared frame identity and canonical record digests for the two B7 processes."""
 import hashlib
 import json
+import math
+from pathlib import Path
 import re
 
 import numpy as np
@@ -97,3 +99,19 @@ def checked_sha256(value):
 def record_digest(fields):
     body = {k: v for k, v in fields.items() if k != "record_sha256"}
     return hashlib.sha256(canonical_bytes(body)).hexdigest()
+
+
+def fractional_point(point):
+    if (not isinstance(point, (tuple, list)) or len(point) != 3
+            or any(type(x) not in (int, float) or not math.isfinite(x) for x in point)):
+        raise ValueError("expected three finite fractional k coordinates")
+    return [float(x) for x in point]
+
+
+def pinned_bytes(path, expected_sha256):
+    """Decode only the bytes whose digest matched the independent pin."""
+    checked_sha256(expected_sha256)
+    data = Path(path).read_bytes()
+    if hashlib.sha256(data).hexdigest() != expected_sha256:
+        raise ValueError("pinned SHA-256 mismatch")
+    return data

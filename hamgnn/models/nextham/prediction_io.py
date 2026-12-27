@@ -16,7 +16,8 @@ from torch_geometric.data import Data
 from ..overlap_reference import _EV, _HERMITIAN_ATOL_EV, _check_unit, _graph_unit
 from .geometry import FIELDS, masks, validated_geometry
 from .records import (array_digest, canonical_bytes, check_graph_identity, frame_fields,
-                      identifier, record_digest, source_fields, strict_json)
+                      record_digest, source_fields, strict_json)
+from .score_receipt import KPAIR_TOL, kpair_fields
 
 
 _SCHEMA = "nhg-prediction-v1"
@@ -42,7 +43,7 @@ def new_file(path):
         os.link(stream.name, path)
 
 
-def write_pair(path, metadata, arrays):
+def _write_pair(path, metadata, arrays):
     """The JSON is the commit marker. An orphan NPZ cannot be read or overwritten."""
     path = Path(path)
     if path.suffix != ".json":
@@ -56,7 +57,7 @@ def write_pair(path, metadata, arrays):
         stream.seek(0)
         payload = dict(metadata, npz_sha256=_digest(stream))
         # Catch metadata corruption as well as mismatched binary files.
-        if metadata["schema"] == _SCHEMA:
+        if metadata["schema"] == _SCHEMA or "prediction_sha256" in metadata:
             payload["record_sha256"] = record_digest(payload)
         encoded = canonical_bytes(payload)
     with new_file(path) as stream:
@@ -168,7 +169,7 @@ def _store(path, graph, h, frame, source, unit, **origin):
     meta = dict(schema=_SCHEMA, **identity, **_LAYOUT, **origin, unit=unit,
                 length_unit="Bohr", orbital_order=_ORDER, basis_id=basis_id(data),
                 geometry_sha256=array_digest(arrays))
-    return write_pair(path, meta, dict(arrays, mask=mask.numpy(), H=h.numpy()))
+    return _write_pair(path, meta, dict(arrays, mask=mask.numpy(), H=h.numpy()))
 
 
 def write_prediction(path, graph, h, *, frame, provenance):
@@ -226,30 +227,20 @@ def read_prediction(path, *, frame=None, source=None):
     return Prediction(meta, data, h)
 
 
-def fractional_point(point):
-    if (not isinstance(point, (tuple, list)) or len(point) != 3
-            or any(type(x) not in (int, float) or not math.isfinite(x) for x in point)):
-        raise ValueError("expected three finite fractional k coordinates")
-    return [float(x) for x in point]
-
-
-def write_kpair(path, target, prediction, overlap, *, frame, source, occupied, k_frac, basis_id):
-    """Publish one explicit nhg-kpair-v1 sample, already in eV with physical S."""
-    fields = frame_fields(frame)
-    if not fields["eligible_spectrum"]:
-        raise ValueError("frame is ineligible for spectral export")
+def write_kpair(path, target, prediction, overlap, *, frame, source, occupied, k_frac, basis_id,
+                prediction_sha256=None, label_sha256=None, degeneracy_tol_ev=KPAIR_TOL):
+    """Publish a complete scored record or a legacy synthetic fixture without invented IDs."""
+    meta = kpair_fields(frame, source, occupied, k_frac, basis_id, prediction_sha256,
+                        label_sha256, degeneracy_tol_ev)
+    if not torch.is_tensor(overlap) or overlap.ndim != 2 or occupied >= 2 * overlap.size(0):
+        raise ValueError("invalid kpair overlap or joint occupied count")
     dim = overlap.size(0)
-    if type(occupied) is not int or not 0 < occupied < 2 * dim:
-        raise ValueError("invalid joint occupied count")
     arrays = {}
     for name, x, shape in (("H_ref", target, (2, dim, dim)), ("H_pred", prediction, (2, dim, dim)),
                            ("S", overlap, (dim, dim))):
-        if (x.dtype not in (torch.float64, torch.complex128) or x.shape != shape
-                or not torch.isfinite(x).all() or not torch.allclose(x, x.mH, rtol=1e-9, atol=1e-9)):
+        if (not torch.is_tensor(x) or x.dtype not in (torch.float64, torch.complex128)
+                or x.shape != shape or not torch.isfinite(x).all()
+                or (x - x.mH).abs().max() > 1e-10):
             raise ValueError(f"invalid kpair {name}")
         arrays[name] = x.detach().resolve_conj().cpu().numpy()
-    identity = {k: fields[k] for k in ("panel", "parent_id", "frame_id", "split")}
-    meta = dict(schema="nhg-kpair-v1", **identity, **source_fields(source),
-                k_frac=fractional_point(k_frac), occupied=occupied, unit="eV",
-                spin_order=["up", "down"], phase="+2pi", basis_id=identifier(basis_id))
-    return write_pair(path, meta, arrays)
+    return _write_pair(path, meta, arrays)

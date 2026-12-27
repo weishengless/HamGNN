@@ -8,6 +8,7 @@ from pathlib import Path
 from hamgnn.models.nextham.prediction_io import new_file, source_fields
 from hamgnn.models.nextham.scoring import aggregate_scores, pair_scores, score_prediction
 from hamgnn.models.nextham.records import strict_json
+from hamgnn.models.nextham.score_receipt import check_export_tolerance
 from .nextham_inputs import add_inputs, requests, trusted_graph
 
 
@@ -54,6 +55,10 @@ def main():
     parser.add_argument("--strict-spectrum", action="store_true")
     parser.add_argument("--export-frame", action="append", default=[], help="export kpairs for this ID")
     args = parser.parse_args()
+    if args.export_frame:
+        check_export_tolerance(args.degeneracy_tol)
+        if args.occupied is None:
+            parser.error("export requires --occupied")
     items = requests(args)
     if set(args.export_frame) - {frame["frame_id"] for frame, _ in items}:
         parser.error("unknown export frame")
