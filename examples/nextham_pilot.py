@@ -26,6 +26,7 @@ def _matrix_config(source, epochs, lr):
 
 
 def _calibrate(model, data, cfg, device, target_ratio, max_weight):
+    train._check_training_execution(model)
     model.train()
     order, _ = train._epoch_order(data, cfg, 1)
     indices = order[:cfg.structures_per_step]
@@ -110,9 +111,8 @@ def run_pilot(cfg, checkpoint, output_dir, *, device="cpu", epochs=2, lr=1.e-4,
     del state
     with torch.jit.optimized_execution(False):
         model = train.make_model(data, cfg).to(device)
-        model.load_state_dict(initial)
-        train.configure_execution(model, **options)
-        execution = dict(options, chunk_size=model[0].blocks[0].edge_chunk_size)
+        train._restore_weights(model, initial)
+        execution = train._training_execution(model, **options)
         train._log("pilot", origin=origin, device=str(device), epochs=epochs, lr=lr,
                    train=len(data.train_idx), val=len(data.val_idx), kpoint=cfg.kpoint,
                    execution=execution, no_jit_opt=True, structures_per_step=cfg.structures_per_step)
@@ -124,7 +124,7 @@ def run_pilot(cfg, checkpoint, output_dir, *, device="cpu", epochs=2, lr=1.e-4,
         for arm, config in (("matrix", control), ("edges", treatment)):
             arm_meta = dict(meta, config=train._config_dict(config))
             (out / (arm + ".yaml")).write_text(yaml.safe_dump(arm_meta["config"]), encoding="utf-8")
-            model.load_state_dict(initial)
+            train._restore_weights(model, initial)
             model.zero_grad(set_to_none=True)
             torch.manual_seed(cfg.seed)
             optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=cfg.weight_decay)
@@ -138,9 +138,9 @@ def run_pilot(cfg, checkpoint, output_dir, *, device="cpu", epochs=2, lr=1.e-4,
                 else:
                     train._log("paired", epoch=epoch, **_pair(history.pop(epoch), result))
                 if epoch:
-                    train._save(out / (arm + ".pt"), meta=arm_meta, epoch=epoch,
-                                model=model.state_dict(), optimizer=optimizer.state_dict(),
-                                origin=origin, execution=execution, calibration=calibration)
+                    train._save_epoch(out / (arm + ".pt"), meta=arm_meta, epoch=epoch,
+                                      model=model, optimizer=optimizer, origin=origin,
+                                      execution=execution, calibration=calibration)
             del optimizer
     if device.type == "cuda":
         train._log("memory", peak_cuda_mib=torch.cuda.max_memory_allocated(device) / 2**20)

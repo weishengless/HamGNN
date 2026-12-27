@@ -247,6 +247,11 @@ kpoint: [0., 0., 0.]
 train_kpoints: [[0., 0., 0.], [0.25, 0., 0.], [0., 0.25, 0.]]
 ```
 
+Python callers can use lists or tuples for each coordinate triple.
+The trainer validates all three numbers before storing the triples as
+lists in the checkpoint and YAML. The training mesh remains an ordered
+list. Omitting it keeps the original fixed-point schema.
+
 Each spectral training visit draws one entry uniformly with replacement.
 Only the selected point is assembled. The epoch seed and shuffled visit
 order reproduce the draws on restart. The `sample` event pairs dataset
@@ -353,15 +358,16 @@ out=$(mktemp -d ./paired.XXXXXX)
 echo "$out"
 python -m examples.nextham_pilot --device cuda \
     --config matrix.yaml --checkpoint matrix.pt --output-dir "$out/runs" \
-    --epochs 6 --lr 1e-4 --target-ratio 0.05 --max-weight 0.003 \
-    --grouped --orbital-maps --chunk-size 1024 | tee "$out/pilot.log"
+    --epochs 6 --lr 1e-4 --target-ratio 0.05 --max-weight 0.003 | tee "$out/pilot.log"
 ```
 
 The pilot takes one process and requires a new output directory. It uses
 the same execution options for both arms and disables TorchScript runtime
 optimization. With four training structures and `structures_per_step: 4`,
-six epochs give six updates per arm. Larger splits cost more. Omit the
-last three flags to use the original operators and configured chunk size.
+six epochs give six updates per arm. Larger splits cost more. The same
+[FP32 restrictions](#compare-execution-policies) apply before calibration.
+If the pilot falls back, calibration and both arms use the same native
+policy throughout. The pilot event and both checkpoints record that choice.
 
 ### How calibration works
 
@@ -416,6 +422,13 @@ For example, run the following for an unambiguous development split.
 
 ```bash
 python -m examples.nextham_train --device cuda --evaluate --no-jit-opt \
-    --config "$out/runs/edges.yaml" --checkpoint "$out/runs/edges.pt" \
-    --grouped --orbital-maps --chunk-size 1024
+    --config "$out/runs/edges.yaml" --checkpoint "$out/runs/edges.pt"
 ```
+
+To finish an interrupted **single arm** use its saved YAML and checkpoint
+with `examples.nextham_train --resume --no-jit-opt` and the same execution
+flags. This preserves its source, calibration and fixed coefficient while
+advancing the epoch and AdamW state. It does not regenerate paired reports.
+The ordinary trainer's rules for ambiguous validation labels still apply.
+Starting a different experiment with `--init-from` or `--migrate-v1-from`
+does not transfer the source calibration.

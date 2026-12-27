@@ -90,6 +90,9 @@ class Config:
                 not isinstance(self.train_kpoints, list) or not self.train_kpoints
                 or not all(_valid_kpoint(k) for k in self.train_kpoints)):
             raise ValueError("train_kpoints must be a nonempty list of fractional k points")
+        self.kpoint = list(self.kpoint)
+        if self.train_kpoints is not None:
+            self.train_kpoints = [list(point) for point in self.train_kpoints]
         if not isinstance(self.weights, dict) or set(self.weights) - {
             "pp", "qq", "pq", "frontier", "edges"
         }:
@@ -358,6 +361,15 @@ def _save(path, **state):
         tmp.unlink(missing_ok=True)
 
 
+def _save_epoch(path, *, meta, epoch, model, optimizer, origin, execution, calibration=None):
+    """Write an ordinary run or one pilot arm with its original calibration."""
+    state = dict(meta=meta, epoch=epoch, model=model.state_dict(),
+                 optimizer=optimizer.state_dict(), origin=origin, execution=execution)
+    if calibration is not None:
+        state["calibration"] = calibration
+    _save(path, **state)
+
+
 def _config_dict(cfg):
     config = asdict(cfg)
     if cfg.train_kpoints is None:
@@ -393,16 +405,17 @@ def _load(path, meta, *, initialize=False, migrate_v1=False):
             del expected["model_semantics"]
         elif saved.get("model_semantics") != _MODEL_SEMANTICS:
             raise ValueError("missing or incompatible checkpoint model semantics")
-        elif initialize:
-            # Only an ordinary fresh optimizer can change the loss weights.
-            config = saved.get("config")
-            if not isinstance(config, dict) or "weights" not in config:
-                raise ValueError("checkpoint configuration mismatch")
-            expected = dict(meta, config=dict(meta["config"], weights=config["weights"]))
-        if saved != expected:
-            raise ValueError("checkpoint configuration, data, basis or split mismatch")
+        config = saved.get("config")
+        if not isinstance(config, dict) or config.keys() != meta["config"].keys():
+            raise ValueError("checkpoint configuration mismatch")
+        # Check the original key set before constructing Config so defaults
+        # cannot fill in missing fields. Only k-point tuples become lists.
+        normalized = _config_dict(Config(**config))
         if initialize:
-            Config(**saved["config"])  # Even the source weights must be valid.
+            # Only an ordinary fresh optimizer can change the loss weights.
+            expected = dict(meta, config=dict(meta["config"], weights=normalized["weights"]))
+        if dict(saved, config=normalized) != expected:
+            raise ValueError("checkpoint configuration, data, basis or split mismatch")
         if not migrate_v1:
             return state
 
@@ -481,6 +494,7 @@ def run(cfg, checkpoint, *, device="cpu", resume=False, evaluate=False, stop_aft
         optimizer = torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
     epoch = 0
     origin = None
+    calibration = None
     with timer.measure("setup.restore_or_fit"):
         if state is None:
             model[1].overlap_reference.fit(data.train_graphs)
@@ -494,6 +508,7 @@ def run(cfg, checkpoint, *, device="cpu", resume=False, evaluate=False, stop_aft
                 epoch = state["epoch"]
                 origin = state.get("origin")
                 if resume:
+                    calibration = state.get("calibration")
                     optimizer.load_state_dict(state["optimizer"])
             del state
     with timer.measure("setup.execution"):
@@ -512,8 +527,8 @@ def run(cfg, checkpoint, *, device="cpu", resume=False, evaluate=False, stop_aft
             if current % cfg.validate_every == 0 or current == last:
                 summary = validate(model, data, cfg, device, current, timer)
             with timer.measure("checkpoint"):
-                _save(path, meta=meta, epoch=current, model=model.state_dict(),
-                      optimizer=optimizer.state_dict(), origin=origin, execution=execution)
+                _save_epoch(path, meta=meta, epoch=current, model=model, optimizer=optimizer,
+                            origin=origin, execution=execution, calibration=calibration)
     if profile:
         _log("timing", stages=timer.summary())
     if device.type == "cuda":
