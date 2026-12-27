@@ -220,6 +220,13 @@ class _OrbitalMaps(nn.Module):
         self.register_load_state_dict_post_hook(self._invalidate)
         self.prepare(head)
 
+    def _apply(self, fn, recurse=True):
+        super()._apply(fn, recurse=recurse)
+        # A float64 -> float32 -> float64 round trip can round the scaled
+        # transform differently from the CG coefficients used to build it.
+        self._built_for = None
+        return self
+
     @staticmethod
     def _invalidate(module, incompatible_keys):
         # The checkpoint includes the head's Clebsch-Gordan coefficients.

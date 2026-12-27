@@ -116,3 +116,31 @@ def test_incompatible_head(head, monkeypatch):
     with pytest.raises(ValueError, match="collinear"):
         configure_orbital_maps(head)
     assert not hasattr(head, "_orbital_maps")
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param(
+    "cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA"),
+)])
+def test_round_trip_without_intermediate_forward(head, device):
+    head.double()
+    configure_orbital_maps(head)
+    try:
+        # A scaled map rounded in float32 differs from scaling the rounded
+        # CG coefficients in float64, even when device and dtype match again.
+        head.to(device).float().double()
+        maps = head._orbital_maps
+        assert maps._built_for is None
+        maps.prepare(head)
+        assert maps.transform.device.type == device
+        basis = torch.eye(head.nao_max**2, device=device, dtype=torch.double, requires_grad=True)
+        parts = basis.split(head.hamiltonian_irreps_dimensions.tolist(), dim=-1)
+        native = head.reorder_matrix(head.merge_tensor_components(parts))
+        mapped = maps.matrix(basis)
+        # The identity cotangent checks every coefficient of the transpose.
+        gm, = torch.autograd.grad(mapped, basis, grad_outputs=basis.detach())
+        gn, = torch.autograd.grad(native, basis, grad_outputs=basis.detach())
+        torch.testing.assert_close((mapped, gm), (native, gn),
+                                   atol=1e-12, rtol=1e-12)
+    finally:
+        configure_orbital_maps(head, enabled=False)
+        head.cpu()
