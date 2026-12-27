@@ -233,9 +233,10 @@ def load_input_map(path, *, map_sha256, frames):
 
 
 def load_a14_inputs(manifest, *, manifest_sha256, data_version, frame_ids, operation,
-                    input_map, map_sha256):
+                    input_map, map_sha256, panel="impact", frames=40, parents=8):
     """Only after full roster approval, join selected rows to a separately pinned map."""
     selected = preflight_a14(manifest, manifest_sha256=manifest_sha256, data_version=data_version,
-                             frame_ids=frame_ids, operation=operation)
+                             frame_ids=frame_ids, operation=operation, panel=panel, frames=frames,
+                             parents=parents)
     files = _join(input_map, map_sha256, selected.values(), manifest_sha256, operation)
     return [(frame, files[key]) for key, frame in selected.items()]

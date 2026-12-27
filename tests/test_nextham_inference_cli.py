@@ -135,7 +135,7 @@ def test_pinned_development_cli(run, tmp_path):
     record, _ = inputs(tmp_path, frame=frame)
     private_map = tmp_path / "locations.jsonl"
     map_hash = save_rows(private_map, [dict(record, grant_sha256=grant_hash)])
-    common = ["--a14-manifest", grant, "--a14-sha256", grant_hash, "--data-version", "mock-v2",
+    common = ["--a14-panel", "synthetic", "--a14-manifest", grant, "--a14-sha256", grant_hash, "--data-version", "mock-v2",
               "--frame-id", "f0", "--input-map", private_map, "--input-map-sha256", map_hash]
     cli(tmp_path, "predict", *common, "--checkpoint", checkpoint, "--no-jit-opt",
         "--output-dir", "verified", guard=original)

@@ -24,7 +24,7 @@ def save_rows(path, rows):
 
 
 def authorize(path, pin, **opts):
-    values = dict(manifest_sha256=pin, data_version="mock-v2",
+    values = dict(manifest_sha256=pin, data_version="mock-v2", panel="synthetic",
                   frame_ids=["f8", "f0"], operation="spectrum")
     return preflight_a14(path, **dict(values, **opts))
 
@@ -93,3 +93,50 @@ def test_duplicate_json_keys_fail_even_on_pinned_bytes(tmp_path):
     path.write_bytes(data)
     with pytest.raises(ValueError, match="duplicate"):
         authorize(path, hashlib.sha256(data).hexdigest())
+
+
+@pytest.mark.parametrize("conflict", [
+    "OLD_TRAIN", "OLD_REGRESSION", "UNKNOWN_EXPOSURE", "UNRESOLVED_LINK",
+    "UNRESOLVED_PROVENANCE", "INVALID_GEOMETRY", "H0_COPIED", "ORDER_UNVERIFIED",
+    "SIGNED_INPUT_MISMATCH", "NO_VERIFIED_SCF_H", "UNCONVERGED", "SK_NOT_CHECKED",
+    "NO_VERIFIED_PHYSICAL_S", "S_ASYMMETRY",
+])
+def test_approved_flags_cannot_override_incompatible_reasons(tmp_path, conflict):
+    rows = roster()
+    rows[-1]["reason_codes"].append(conflict)
+    path = tmp_path / "roster"
+    with pytest.raises(ValueError):
+        authorize(path, save_rows(path, rows))
+
+
+def test_profile_cannot_mix_panels_or_bypass_operation_prerequisites(tmp_path):
+    path = tmp_path / "roster"
+    for change, operation in ((dict(panel="impact"), "matrix"),
+                              (dict(eligible_inference=False), "matrix"),
+                              (dict(eligible_matrix=False, eligible_spectrum=False), "inference")):
+        rows = roster()
+        rows[-1].update(change)
+        with pytest.raises(ValueError):
+            authorize(path, save_rows(path, rows), operation=operation)
+    rows = [dict(row, data_version="unversioned") for row in roster()]
+    with pytest.raises(ValueError):
+        authorize(path, save_rows(path, rows), data_version="unversioned")
+
+
+def test_explicit_synthetic_expectations_do_not_shrink_the_impact_profile(tmp_path):
+    row = roster()[0]
+    path = tmp_path / "example"
+    pin = save_rows(path, [row])
+    options = dict(frames=1, parents=1, frame_ids=["f0"], panel="synthetic")
+    assert authorize(path, pin, **options)["f0"]["dataset_id"] == "mock-v2"
+    with pytest.raises(ValueError):
+        authorize(path, pin, frame_ids=["f0"], panel="synthetic")
+    negative = save_rows(path, [dict(row, eligible_spectrum=False)])
+    with pytest.raises(ValueError, match="SHA-256"):
+        authorize(path, pin, **options)
+    with pytest.raises(ValueError, match="spectrum"):
+        authorize(path, negative, **options)
+    assert authorize(path, negative, operation="matrix", **options)
+    impact = save_rows(path, [dict(row, panel="impact")])
+    with pytest.raises(ValueError, match="40"):
+        authorize(path, impact, **dict(options, panel="impact"))

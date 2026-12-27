@@ -15,6 +15,9 @@ def add_inputs(parser, *fields):
     group.add_argument("--a14-manifest", type=Path, help="original approved development JSONL")
     parser.add_argument("--a14-sha256", help="independently pinned original A14 manifest digest")
     parser.add_argument("--data-version", help="independently pinned A14 data version")
+    parser.add_argument("--a14-panel", choices=("impact", "synthetic"), help="expected A14 panel")
+    parser.add_argument("--a14-frames", type=int, help="expected frame count (40 for impact)")
+    parser.add_argument("--a14-parents", type=int, help="expected parent count (8 for impact)")
     parser.add_argument("--frame-id", action="append", help="explicit A14 subset, repeatable")
     parser.add_argument("--input-map", type=Path, help="trusted private input map for verified operation")
     parser.add_argument("--input-map-sha256", help="independently pinned input map digest")
@@ -31,6 +34,7 @@ def requests(args):
     if any(single.values()) and (args.input_map or not args.frame):
         raise ValueError("use exactly one source of private file locators")
     grant = (args.data_version, args.a14_sha256, args.frame_id)
+    profile = (args.a14_panel, args.a14_frames, args.a14_parents)
     if args.a14_manifest:
         if not args.input_map or not all(grant):
             raise ValueError("A14 requires an input map, both pins, version and explicit frame IDs")
@@ -39,8 +43,10 @@ def requests(args):
         return load_a14_inputs(args.a14_manifest, manifest_sha256=args.a14_sha256,
                                data_version=args.data_version, frame_ids=args.frame_id,
                                operation=operation, input_map=args.input_map,
-                               map_sha256=args.input_map_sha256)
-    if any(value is not None for value in grant):
+                               map_sha256=args.input_map_sha256, panel=args.a14_panel or "impact",
+                               frames=40 if args.a14_frames is None else args.a14_frames,
+                               parents=8 if args.a14_parents is None else args.a14_parents)
+    if any(value is not None for value in grant + profile):
         raise ValueError("use A14 options only with --a14-manifest")
 
     if args.frame:

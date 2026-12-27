@@ -152,7 +152,7 @@ def test_failed_full_audit_precedes_any_locator(tmp_path):
     rows[-1]["approved_development"] = False
     path = tmp_path / "release"
     with pytest.raises(ValueError, match="approved"):
-        load_a14_inputs(path, manifest_sha256=save_rows(path, rows), data_version="mock-v2",
+        load_a14_inputs(path, manifest_sha256=save_rows(path, rows), data_version="mock-v2", panel="synthetic",
                         frame_ids=["f0"], operation="matrix", input_map=tmp_path / "unread",
                         map_sha256="0"*64)
 
@@ -245,7 +245,7 @@ def test_inference_and_matrix_approvals_are_not_interchangeable(tmp_path):
     pin = save_rows(manifest, roster())
     frame = authorize(manifest, pin)["f0"]
     row, h = inputs(tmp_path, frame=frame)
-    args = dict(manifest_sha256=pin, data_version="mock-v2", frame_ids=["f0"], input_map=private,
+    args = dict(manifest_sha256=pin, data_version="mock-v2", panel="synthetic", frame_ids=["f0"], input_map=private,
                 map_sha256=save_rows(private, [dict(row, grant_sha256=pin)]))
     (_, predict), = load_a14_inputs(manifest, operation="inference", **args)
     (_, matrix), = load_a14_inputs(manifest, operation="matrix", **args)

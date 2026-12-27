@@ -221,19 +221,24 @@ The verified path cannot infer a missing orientation from the shape alone.
 Preserve the original anonymous release bytes. Use `--a14-manifest` with
 the separately trusted `--a14-sha256` and `--data-version`, a pinned
 private map and repeatable `--frame-id` selectors. Do not add fields to
-the anonymous rows. The loader verifies the complete 40-frame, eight-parent
-roster before opening the map, including unselected rows. It requires
+the anonymous rows. The default `--a14-panel impact` requires exactly 40
+frames and eight parents. Only an explicit `--a14-panel synthetic` can use
+different separately pinned `--a14-frames` and `--a14-parents` counts.
+The loader checks every row before opening the map, including unselected
+rows, and rejects conflicting provenance or eligibility reasons. It requires
 `approved_development`, historical role `development`, split `regression`,
 seen exposure and seen label exposure, structural eligibility and no
-independent eligibility. Prediction requires `eligible_inference`. Matrix
-scoring requires `eligible_matrix`, and spectra additionally require
+independent eligibility. The approved profile requires both `eligible_inference`
+and `eligible_matrix` throughout the roster. Spectra additionally require
 `eligible_spectrum`. Only the internal projection maps `data_version` to
 `dataset_id`. Adding a dataset ID to a release cannot authorize it.
 
 The Python entry points are `a14.preflight_a14` for the public check and
 `input_evidence.load_a14_inputs` for the checked join. The latter returns
 (frame, files) pairs in the requested order. Give it the same pins and
-`operation="inference"`, `"matrix"` or `"spectrum"`. Approval for one
+`operation="inference"`, `"matrix"` or `"spectrum"`. For a separately
+registered single-row fixture also pass `panel="synthetic", frames=1, parents=1`.
+Approval for one
 operation does not imply another. The synthetic regression in
 `tests/test_nextham_inference_a14.py` requires no private data.
 
