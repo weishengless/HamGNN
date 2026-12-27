@@ -1,0 +1,63 @@
+# SPDX-License-Identifier: GPL-3.0-only
+"""Score completed physical H files against separate trusted OpenMX labels."""
+import argparse
+import json
+from pathlib import Path
+
+from hamgnn.models.nextham.prediction_io import new_file, source_fields
+from hamgnn.models.nextham.scoring import aggregate_scores, score_prediction
+from .nextham_inputs import add_inputs, requests, trusted_graph
+
+
+def _scores(args, items):
+    sources = {}
+    for directory in args.predictions:
+        marker = directory / ".complete.json"
+        if marker.exists():
+            sources[directory] = source_fields(json.loads(marker.read_text(encoding="utf-8")))
+    for frame, paths in items:
+        labels = trusted_graph(paths["labels"])
+        frame_id = frame["frame_id"]
+        for index, directory in enumerate(args.predictions):
+            out = None
+            if frame_id in args.export_frame:
+                out = args.output_dir / "kpairs" / str(index) / frame_id
+            row = score_prediction(
+                directory / (frame_id + ".json"), labels, frame=frame, source=sources.get(directory),
+                occupied=args.occupied, kpoints=args.kpoint, degeneracy_tol=args.degeneracy_tol,
+                strict_spectrum=args.strict_spectrum, kpair_dir=out)
+            sources[directory] = source_fields(row)
+            if out is not None:
+                row["kpair_directory"] = out.relative_to(args.output_dir).as_posix()
+            yield row
+        del labels
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    add_inputs(parser, "labels")
+    parser.add_argument("--predictions", type=Path, action="append", required=True,
+                        help="directory with <frame_id>.json pairs, repeat for other models or seeds")
+    parser.add_argument("--occupied", type=int, help="total occupied levels over both spins")
+    parser.add_argument("--kpoint", nargs=3, type=float, action="append", help="fractional k, repeatable")
+    parser.add_argument("--degeneracy-tol", type=float, default=1e-8, help="eV")
+    parser.add_argument("--strict-spectrum", action="store_true")
+    parser.add_argument("--export-frame", action="append", default=[], help="export kpairs for this ID")
+    args = parser.parse_args()
+    items = requests(args)
+    if set(args.export_frame) - {frame["frame_id"] for frame, _ in items}:
+        parser.error("unknown export frame")
+    args.output_dir.mkdir(parents=True, exist_ok=False)
+    with new_file(args.output_dir / "frames.jsonl") as stream:
+        def records():
+            for row in _scores(args, items):
+                stream.write(json.dumps(row, allow_nan=False).encode("utf-8") + b"\n")
+                yield row
+        summary = aggregate_scores(records())
+    with new_file(args.output_dir / "summary.json") as stream:
+        stream.write(json.dumps(summary, allow_nan=False, indent=2).encode("utf-8") + b"\n")
+    print(json.dumps(dict(frames=len(items), runs=len(args.predictions))))
+
+
+if __name__ == "__main__":
+    main()
