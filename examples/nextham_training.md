@@ -285,10 +285,16 @@ seven rows. Retaining activations alone has no effect without chunking.
 | `--retain-activations` | Skip backward recomputation for chunked attention. This can cost substantial memory. Measure the default first. |
 
 **FP32 restriction.** In the four-layer [strained iodine test](../tests/test_nextham_iodine.py)
-both grouping alone and changing the attention partition alone can exceed
-the limits below. In FP32 the trainer falls back to the complete native
-policy (original operators, YAML chunk size, replay when chunked) if
-grouping or a different chunk size is requested. This applies to fresh
+grouping, changing the attention partition and using orbital maps can
+each exceed the limits below. Even at fixed geometry a change in the
+initial moment can make a maps-only AdamW step fail while H, loss and
+gradient differences pass. The exact errors depend on the device and
+numerical libraries.
+
+The FP32 trainer treats `--grouped`, `--orbital-maps` and a change to
+the configured chunk size as benchmark-only. Any such request selects
+the complete native policy (original readout and attention, YAML chunk
+size, replay when chunked). This applies to fresh
 runs, resume, initialization, migration and evaluation before the first
 forward. The setup event and checkpoint record the actual execution flags
 and, on fallback, the requested policy and reason. To choose a different
@@ -298,7 +304,7 @@ and establish a new baseline. Check memory before doing so.
 The raw `configure_execution` hook remains available for controlled
 numerical comparisons. A passing benchmark applies only to that graph,
 model state, device, precision and policy. It cannot authorize grouping
-on a different graph or after another optimizer step.
+or orbital maps on a different graph or after another optimizer step.
 
 These options leave the YAML, parameter keys and optimizer layout unchanged.
 The trainer records the execution choices in the checkpoint for reference.
@@ -324,8 +330,10 @@ timing proceeds.
 | Relative L2 gradient difference before clipping, globally and for each of encoder, attention, trace and head | 1e-3 |
 | L2 difference between updates divided by the native update norm | 5e-3 |
 
-Timing requires at least three paired repetitions. With one or two, the
-benchmark reports parity only. Each timed repetition measures both
+Timing requires at least three paired repetitions. With one or two,
+the benchmark checks parity and skips timing. A requested `--alignment`
+pass still runs on the candidate if parity passes. A failed comparison
+blocks both timing and alignment. Each timed repetition measures both
 policies and alternates which runs first.
 `native` and `candidate` report synchronized forward, objective, backward
 and clipping times, excluding setup, data loading, policy switches and

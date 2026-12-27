@@ -143,17 +143,25 @@ def configure_execution(model, **options):
     configure_orbital_maps(head, enabled=policy["orbital_maps"])
 
 
+def _restricted_fp32(model, *, grouped, orbital_maps, chunk_override):
+    """Use the same rule for requested policies and live modules."""
+    # Individual kernels can change rounding even when all other flags match.
+    # A single passing step cannot certify other inputs or subsequent steps.
+    return (grouped or orbital_maps or chunk_override) and any(
+        p.dtype == torch.float32 for p in model.parameters()
+    )
+
+
 def _training_execution(model, **options):
     """Choose once, before validation, training or calibration. Never switch mid-run."""
     configured = model[0].blocks[0].configured_chunk_size
     requested = _resolve_execution(configured, **options)
-    # Both regrouping and repartitioning alone can amplify FP32 rounding.
-    # Passing a benchmark on one graph cannot certify other inputs or steps.
-    if next(model.parameters()).dtype == torch.float32 and (
-            requested["grouped"] or requested["chunk_size"] != configured):
+    if _restricted_fp32(model, grouped=requested["grouped"], orbital_maps=requested["orbital_maps"],
+                        chunk_override=requested["chunk_size"] != configured):
         native = _resolve_execution(configured)
         configure_execution(model, **native)
-        reason = "FP32 grouping and chunk overrides are benchmark-only. Using native YAML policy."
+        reason = ("FP32 grouping, orbital maps and chunk overrides are benchmark-only. "
+                  "Using the native YAML policy.")
         return dict(native, requested=requested, fallback_reason=reason)
     configure_execution(model, **requested)
     return requested
@@ -161,16 +169,22 @@ def _training_execution(model, **options):
 
 def _check_training_execution(model):
     """Prevent direct epoch or validation calls from bypassing the runner's policy."""
-    for rep in model.children():
-        if isinstance(rep, NextHAMRepresentation) and rep.centers.dtype == torch.float32:
-            if any(b.grouped or b.edge_chunk_size != b.configured_chunk_size for b in rep.blocks):
-                raise ValueError("unverified FP32 execution policy, use the benchmark for comparisons")
+    blocks = [block for rep in model.children() if isinstance(rep, NextHAMRepresentation)
+              for block in rep.blocks]
+    if _restricted_fp32(
+        model,
+        grouped=any(b.grouped for b in blocks),
+        orbital_maps=any(getattr(m, "_orbital_maps", None) is not None for m in model.children()),
+        chunk_override=any(b.edge_chunk_size != b.configured_chunk_size for b in blocks),
+    ):
+        raise ValueError("unverified FP32 execution policy, use the benchmark for comparisons")
 
 
 def _execution_args(parser):
     parser.add_argument("--grouped", action="store_true",
                         help="benchmark grouped attention (FP32 training falls back to native)")
-    parser.add_argument("--orbital-maps", action="store_true", help="precompute OpenMX output transforms")
+    parser.add_argument("--orbital-maps", action="store_true",
+                        help="benchmark orbital maps (FP32 training falls back to native)")
     parser.add_argument("--retain-activations", action="store_true",
                         help="keep chunk activations instead of replaying them in backward (higher memory)")
     parser.add_argument("--chunk-size", type=int,
