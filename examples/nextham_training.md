@@ -89,9 +89,9 @@ fixed weights before training, at `validate_every` epochs and at the last
 requested epoch. With 1,024 training rows and four structures per update
 there are 256 updates per epoch. The supplied two-epoch schedule warms up
 for 384 updates and then decays to the floor. Shorter runs can finish
-during warm-up. This runner uses the native operators on one device.
-It does not reproduce the four-rank scheduling or local fused contractions
-of the earlier experiment.
+during warm-up. This runner defaults to the native operators on one device.
+See [execution policies](#compare-execution-policies) for optional grouped
+operations. The earlier four-rank scheduling remains outside this example.
 
 A fresh run refuses an existing checkpoint. Each completed epoch atomically
 replaces the last checkpoint, including the optimizer, reference and split.
@@ -249,6 +249,11 @@ kpoint: [0., 0., 0.]
 train_kpoints: [[0., 0., 0.], [0.25, 0., 0.], [0., 0.25, 0.]]
 ```
 
+Python callers can use lists or tuples for each coordinate triple.
+The trainer validates all three numbers before storing the triples as
+lists in the checkpoint and YAML. The training mesh remains an ordered
+list. Omitting it keeps the original fixed-point schema.
+
 Each spectral training visit draws one entry uniformly with replacement.
 Only the selected point is assembled. The epoch seed and shuffled visit
 order reproduce the draws on restart. The `sample` event pairs dataset
@@ -346,3 +351,104 @@ pass. It reports the ratio of the weighted spectral gradient norm to the
 matrix gradient norm and their cosine before clipping. A zero denominator
 gives `null`. These are local diagnostics at the starting weights. Check
 validation spin counts and signed margins separately over training.
+
+## Calibrate a fixed edge weight and run matched training
+
+Use `examples.nextham_pilot` to test whether a stronger edge signal helps
+the spin occupations over several updates. Start with the **original
+matrix-only YAML and its checkpoint** in their original working directory.
+Both must pass the trainer's full metadata check, including schedule,
+weights, split, source signature and basis. Set `occupied` in the source
+experiment and use a single fixed `kpoint`. No reference is refitted.
+
+```bash
+set -euo pipefail
+export OMP_NUM_THREADS=1
+out=$(mktemp -d ./paired.XXXXXX)
+echo "$out"
+python -m examples.nextham_pilot --device cuda \
+    --config matrix.yaml --checkpoint matrix.pt --output-dir "$out/runs" \
+    --epochs 6 --lr 1e-4 --target-ratio 0.05 --max-weight 0.003 | tee "$out/pilot.log"
+```
+
+The pilot takes one process and requires a new output directory. It uses
+the same execution options for both arms and disables TorchScript runtime
+optimization. With four training structures and `structures_per_step: 4`,
+six epochs give six updates per arm. Larger splits cost more. The same
+[FP32 restrictions](#compare-execution-policies) apply before calibration.
+Even a request for just `--orbital-maps` in FP32 selects the native
+readout and attention before the first calibration batch. Calibration
+and both arms use that policy throughout. The pilot event and both
+checkpoints record the requested flags, actual policy and fallback reason.
+
+### How calibration works
+
+Before validation or any optimizer step, the pilot visits the first
+shuffled **training** batch in the trainer's actual order. For each
+structure it computes separate unclipped gradients of the matrix MSE
+and the unweighted centered edge MSE. It accumulates the two vectors
+in FP64 on CPU and releases the graph before loading the next structure.
+Only the mean vectors enter the calibration, so gradients from different
+structures can cancel.
+
+Let M and E be their respective L2 norms. The fixed edge coefficient is
+`min(max_weight, target_ratio * M / E)`. The `calibration` record reports
+both norms, the cosine between the means, the training indices, the chosen
+weight, whether the cap applied and the achieved ratio `weight * E / M`.
+The 5% target and 0.003 cap above are exploratory settings. This ratio
+applies only before clipping at the starting weights. AdamW rescaling and
+subsequent updates can change the influence of the two losses. A zero mean
+gradient or ambiguous training filling cannot define this experiment.
+
+### Reading the results
+
+Each arm reloads the original weights and starts fresh AdamW with the
+same constant learning rate, clipping, weight decay and shuffled batches.
+Only `weights.edges` differs. The matrix arm runs first. The second arm
+emits `paired` records for epoch zero and every completed epoch. Check
+initial agreement, then compare the same epochs. `delta` is edges minus
+matrix. Negative deltas indicate lower errors than the control.
+Each `update` includes the arm and pre-clipping gradient norm.
+
+| Field | Meaning |
+| --- | --- |
+| `mae_mev` | Mean validation matrix MAE across structures. |
+| `up_count_mae` | Mean minimum distance in states between the two allowed spin-up count ranges. Overlap gives zero. |
+| `spin_mismatch_fraction` | Fraction of structures with disjoint ranges. |
+| `margin_mae_mev` | Mean absolute error between the signed predicted margin at target spin counts and the target spacing. Only unique target counts enter. |
+| `margin_structures` | Number of structures contributing to the margin error. With zero contributors the error and delta are null. |
+| `spacing_mae_mev` | Mean absolute error of the independently sorted joint spacing. |
+| `by_index` | Target counts and spacing, each arm's predicted counts, spacing, signed margin and centered edge RMSE. |
+
+Both arms use common, unweighted validation diagnostics. A tied target
+with ambiguous spin counts retains its count range and spacing, with null
+margin and edge RMSE. The standard trainer with positive `weights.edges`
+requires unambiguous targets wherever it evaluates the weighted objective.
+Keep this in mind when re-evaluating such splits.
+
+Python callers can supply `model.irreps_hidden` as an ordered sequence
+of e3nn terms. The checkpoint and YAML both use lists of
+`[multiplicity, irrep]` pairs, for example `[[32, "0e"], [24, "1o"]]`.
+When reading older checkpoints the trainer accepts equivalent tuple
+pairs. It preserves term order, multiplicity, degree and parity, including
+repeated or zero-multiplicity terms. String configurations retain their
+original spelling. No other model fields are normalized.
+
+The output directory contains `matrix.yaml`, `edges.yaml`, `matrix.pt`
+and `edges.pt`. Checkpoints use the trainer's format and save the latest
+completed epoch, optimizer, source and calibration. Keep the working
+directory unchanged and pass the execution flags again for evaluation.
+For example, run the following for an unambiguous development split.
+
+```bash
+python -m examples.nextham_train --device cuda --evaluate --no-jit-opt \
+    --config "$out/runs/edges.yaml" --checkpoint "$out/runs/edges.pt"
+```
+
+To finish an interrupted **single arm** use its saved YAML and checkpoint
+with `examples.nextham_train --resume --no-jit-opt` and the same execution
+flags. This preserves its source, calibration and fixed coefficient while
+advancing the epoch and AdamW state. It does not regenerate paired reports.
+The ordinary trainer's rules for ambiguous validation labels still apply.
+Starting a different experiment with `--init-from` or `--migrate-v1-from`
+does not transfer the source calibration.
