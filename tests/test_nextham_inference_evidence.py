@@ -267,3 +267,36 @@ def test_graph_and_label_eligibility_do_not_imply_each_other(tmp_path):
     assert files.load_inputs(FRAME).graph.atom_ids.tolist() == [31, 73]
     with pytest.raises(ValueError, match="SHA-256"):
         files.load_labels(FRAME)
+
+
+@pytest.mark.parametrize("swap", [False, True])
+def test_separately_pinned_scores_must_describe_the_same_magnetic_state(tmp_path, swap):
+    """Matching labels alone cannot identify the signed model inputs."""
+    from hamgnn.models.nextham.scoring import pair_scores, aggregate_scores
+
+    results = []
+    for index, model in enumerate(("r2", "nextham4")):
+        row, h = inputs(tmp_path, permute=bool(index and not swap))
+        source = dict(R2, model_id=model, checkpoint_id=f"frozen-{index}")
+        h_input = h.flip(1) if index and swap else h
+        if index and swap:
+            original = registered(tmp_path, row).load_inputs(FRAME)
+            swapped = -np.array(MOMENTS)
+            np.save(tmp_path / "m.npy", swapped)
+            row["moments_sha256"] = sha(tmp_path / "m.npy")
+            row.update(input_fingerprints(original.graph, swapped))
+        row["external"] = [dict(source, h_sha256=physical_h_digest(h_input, "Hartree"))]
+        files = registered(tmp_path, row)
+        packet = files.load_inputs(FRAME)
+        path = tmp_path / f"{model}.json"
+        store(path, packet.graph, h_input, inputs=packet, source=source)
+        results.append(score_prediction(path, files.load_labels(FRAME), frame=FRAME))
+    assert results[0]["label_sha256"] == results[1]["label_sha256"]
+    if swap:
+        with pytest.raises(ValueError, match="magnetic"):
+            pair_scores(results)
+        with pytest.raises(ValueError, match="identity"):
+            aggregate_scores(results)
+    else:
+        assert len(pair_scores(results)) == 1
+        assert len(aggregate_scores(results)) == 2

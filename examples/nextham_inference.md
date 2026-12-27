@@ -292,7 +292,10 @@ remain usable after interruption.
 Use `--paired` with repeated `--predictions` for historical R2 and four-layer
 comparisons. The optional `pairs.jsonl` joins by data version, panel, split,
 exposure, parent, frame and seed. It retains both checkpoint IDs, checks the
-ordered label operands and matches spectra by fractional coordinates. A missing
+ordered label operands and matches spectra by fractional coordinates.
+Pinned scores also carry the signed-moment assignment digest. Aggregation
+and pairing reject a different magnetic state at the same geometry, even
+when both scores have valid independent pins. A missing
 partner, duplicate key or changed filling fails. `mae_delta_ev` is four-layer
 minus R2 MAE per group and channel. The same join is available as
 `pair_scores(rows)` on the scalar reports.

@@ -128,3 +128,34 @@ def test_incomplete_native_provenance_cannot_impersonate_r2(tmp_path):
         write_prediction(tmp_path / "invalid.json", g, h, frame=FRAME,
                          provenance=dict(R2, execution=execution, coefficient_ev=0.,
                                          model_semantics="unverified"))
+
+
+def test_interruption_between_binary_and_header(tmp_path, monkeypatch):
+    import os
+    from pathlib import Path
+
+    publish = os.link
+    header = tmp_path / "f0.json"
+    payload = header.with_suffix(".npz")
+
+    def interrupt(source, target):
+        if Path(target) == header:
+            assert payload.exists()
+            with np.load(payload, allow_pickle=False) as arrays:
+                assert "H" in arrays.files
+            raise InterruptedError("stopped before JSON publication")
+        publish(source, target)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "link", interrupt)
+        with pytest.raises(InterruptedError):
+            store(header)
+    original = payload.read_bytes()
+    with pytest.raises(FileNotFoundError):
+        read_prediction(header)
+    with pytest.raises(FileExistsError):
+        store(header)
+    assert payload.read_bytes() == original
+    fresh = tmp_path / "retry.json"
+    store(fresh)
+    read_prediction(fresh, frame=FRAME, source=R2)

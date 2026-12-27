@@ -117,18 +117,22 @@ def test_missing_overlap_and_ambiguous_occupations(tmp_path):
         score_prediction(path, g, frame=FRAME, occupied=2, strict_spectrum=True)
 
 
-def test_alignment_units_nonzero_phase_and_wrap(tmp_path):
+@pytest.mark.parametrize("triclinic", [False, True])
+def test_alignment_units_nonzero_phase_and_wrap(tmp_path, triclinic):
     import numpy as np
     from hamgnn.models.overlap_reference import HARTREE_TO_EV
 
     g = line()
+    if triclinic:
+        # Keep the physical x bonds fixed, and wrap through two skew lattice vectors.
+        g.cell[1, 0], g.cell[2, 0], g.cell[2, 1] = 2.4, -1.3, .8
     g.atom_ids = torch.tensor([81, 42])
     g.Hon[:, :, 0] = g.Hon.new_tensor([[-2., -1.], [1., 3.]])
     g.Hoff[:, 0, 0] = g.Hoff.new_tensor([.2, .2, .4, .4, .8, .8])
     g.Son, g.Soff = g.Hon.new_ones(2, 1), g.Hoff.new_zeros(6, 1)
     g.Sgoff = g.Soff + 100.  # Would make the overlap indefinite if used.
     other = g.clone()
-    wrap = torch.tensor([[0, 1, 0], [1, 0, 0]])
+    wrap = torch.tensor([[0, 1, 0], [1, 0, -1]])
     i, j = g.edge_index
     other.pos += wrap.double() @ other.cell
     other.cell_shift += wrap[i] - wrap[j]
