@@ -10,6 +10,7 @@ import torch
 
 from hamgnn.models.nextham.inference import load_nextham_checkpoint
 from hamgnn.models.nextham.prediction_io import new_file, source_fields, write_prediction
+from hamgnn.models.nextham.records import check_graph_identity
 from .nextham_inputs import add_inputs, requests, trusted_graph
 
 
@@ -26,10 +27,11 @@ def main():
     with torch.jit.optimized_execution(False) if args.no_jit_opt else nullcontext():
         for frame, paths in items:
             graph = trusted_graph(paths["graph"])
+            check_graph_identity(graph, frame)
             moments = np.load(paths["moments"], allow_pickle=False)
             if not isinstance(moments, np.ndarray) or moments.dtype.kind not in "fiu":
                 raise ValueError("expected a numeric .npy of signed initial moments")
-            h = predictor.predict(graph, signed_moments=moments)
+            h = predictor.predict(graph, signed_moments=moments, frame=frame)
             path = args.output_dir / (frame["frame_id"] + ".json")
             write_prediction(path, graph, h, frame=frame, provenance=predictor.provenance)
             del h, graph

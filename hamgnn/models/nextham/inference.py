@@ -9,6 +9,7 @@ import torch
 from ..continuous_collinear import continuous_collinear, prepare_graphs
 from ..overlap_reference import _CONVENTION, _tensor, _working_unit
 from .geometry import geometry_only
+from .records import check_graph_identity
 from .model_config import FORMAT_VERSION, MODEL_SEMANTICS, build_model, model_config
 
 
@@ -189,8 +190,9 @@ class NextHAMPredictor:
 
     @torch.inference_mode(False)
     @torch.no_grad()
-    def predict(self, graph, *, signed_moments):
+    def predict(self, graph, *, signed_moments, frame=None):
         """Return physical H [N+E,2,nao_max²] on the selected device in graph units."""
+        check_graph_identity(graph, frame)
         unit = _working_unit(graph)
         data = geometry_only(graph)
         width = data.reference_orbitals.size(1)

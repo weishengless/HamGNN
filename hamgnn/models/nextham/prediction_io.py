@@ -3,7 +3,6 @@
 from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
-import json
 import math
 import os
 from pathlib import Path
@@ -16,46 +15,13 @@ from torch_geometric.data import Data
 
 from ..overlap_reference import _EV, _HERMITIAN_ATOL_EV, _check_unit, _graph_unit
 from .geometry import FIELDS, masks, validated_geometry
+from .records import (array_digest, canonical_bytes, check_graph_identity, frame_fields,
+                      identifier, record_digest, source_fields, strict_json)
 
 
-_FRAME = ("dataset_id", "panel", "parent_id", "frame_id", "split", "exposure",
-          "eligible_matrix", "eligible_spectrum", "reason_codes")
-_SOURCE = ("model_id", "seed_id", "checkpoint_id")
 _SCHEMA = "nhg-prediction-v1"
 _LAYOUT = dict(quantity="physical_H", spin_order=["up", "down"], layout="onsite_then_directed")
 _ORDER = "atom_then_ascending_openmx_slot"
-
-
-def identifier(value):
-    if not isinstance(value, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.+-]*", value):
-        raise ValueError("expected an anonymous identifier, without paths")
-    return value
-
-
-def frame_fields(row):
-    """Project an augmented nhg-frame-v1 row, never its private locators."""
-    if not isinstance(row, dict) or not set(_FRAME) <= row.keys():
-        raise ValueError("incomplete frame identity")
-    if (row.get("schema") != "nhg-frame-v1"
-            or row["panel"] not in ("synthetic", "no_impact", "impact", "external", "historical")
-            or row["split"] not in ("train", "val", "regression", "unassigned")
-            or row["exposure"] not in ("seen", "unseen", "unknown")
-            or type(row["eligible_matrix"]) is not bool or type(row["eligible_spectrum"]) is not bool
-            or not isinstance(row["reason_codes"], list)):
-        raise ValueError("invalid frame metadata or sealed test split")
-    for value in (row["dataset_id"], row["parent_id"], row["frame_id"], *row["reason_codes"]):
-        identifier(value)
-    return {key: row[key] for key in _FRAME}
-
-
-def source_fields(source):
-    if not isinstance(source, dict) or not set(_SOURCE) <= source.keys():
-        raise ValueError("missing model, seed or checkpoint identity")
-    return {key: identifier(source[key]) for key in _SOURCE}
-
-
-def _json_bytes(record):
-    return json.dumps(record, allow_nan=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
 
 def _digest(stream):
@@ -91,8 +57,8 @@ def write_pair(path, metadata, arrays):
         payload = dict(metadata, npz_sha256=_digest(stream))
         # Catch metadata corruption as well as mismatched binary files.
         if metadata["schema"] == _SCHEMA:
-            payload["record_sha256"] = hashlib.sha256(_json_bytes(payload)).hexdigest()
-        encoded = _json_bytes(payload)
+            payload["record_sha256"] = record_digest(payload)
+        encoded = canonical_bytes(payload)
     with new_file(path) as stream:
         stream.write(encoded + b"\n")
     return payload
@@ -110,15 +76,6 @@ def _arrays(path, meta):
                     or names - required - {"cell", "atom_ids"}):
                 raise ValueError("unexpected prediction array names")
             return {k: torch.from_numpy(archive[k]) for k in names}
-
-
-def array_digest(arrays):
-    digest = hashlib.sha256()
-    for name, value in sorted(arrays.items()):
-        array = np.ascontiguousarray(value)
-        digest.update(_json_bytes([name, str(array.dtype), array.shape]))
-        digest.update(array.reshape(-1).view(np.uint8))
-    return digest.hexdigest()
 
 
 def basis_id(data):
@@ -188,6 +145,7 @@ def _native_fields(source):
 
 
 def _store(path, graph, h, frame, source, unit, **origin):
+    check_graph_identity(graph, frame)
     identity = dict(**frame_fields(frame), **source_fields(source))
     data = physical_geometry(graph)
     h = torch.as_tensor(h).detach().cpu()
@@ -224,11 +182,11 @@ def read_prediction(path, *, frame=None, source=None):
     path = Path(path)
     if path.suffix != ".json":
         raise ValueError("read the completed JSON sidecar")
-    meta = json.loads(path.read_text(encoding="utf-8"))
+    meta = strict_json(path.read_text(encoding="utf-8"))
     if not isinstance(meta, dict) or meta.get("schema") != _SCHEMA:
         raise ValueError("unknown prediction format")
     digest = meta.pop("record_sha256", None)
-    if digest != hashlib.sha256(_json_bytes(meta)).hexdigest():
+    if digest != record_digest(meta):
         raise ValueError("prediction record SHA-256 mismatch")
     meta["record_sha256"] = digest
     if (meta.get("orbital_order") != _ORDER or meta.get("length_unit") != "Bohr"

@@ -7,6 +7,7 @@ from pathlib import Path
 
 from hamgnn.models.nextham.prediction_io import new_file, source_fields
 from hamgnn.models.nextham.scoring import aggregate_scores, pair_scores, score_prediction
+from hamgnn.models.nextham.records import strict_json
 from .nextham_inputs import add_inputs, requests, trusted_graph
 
 
@@ -15,7 +16,7 @@ def _scores(args, items, paired):
     for directory in args.predictions:
         marker = directory / ".complete.json"
         if marker.exists():
-            sources[directory] = source_fields(json.loads(marker.read_text(encoding="utf-8")))
+            sources[directory] = source_fields(strict_json(marker.read_text(encoding="utf-8")))
     for frame, paths in items:
         if not frame["eligible_matrix"]:
             raise ValueError("frame is ineligible for matrix scoring")

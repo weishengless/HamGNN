@@ -14,6 +14,7 @@ from .geometry import masks
 from .prediction_io import (array_digest, basis_id, fractional_point, frame_fields,
                             physical_geometry, read_prediction, source_fields, write_kpair)
 from .reciprocal import assemble_pair
+from .records import check_graph_identity
 from .subspace import SubspaceReference
 
 
@@ -157,12 +158,10 @@ def score_prediction(path, labels, *, frame, source=None, occupied=None, kpoints
     identity = frame_fields(frame)
     if not identity["eligible_matrix"]:
         raise ValueError("frame is ineligible for matrix scoring")
+    check_graph_identity(labels, frame)
     prediction = read_prediction(path, frame=frame, source=source)
     if getattr(labels, "spin_order", ["up", "down"]) != ["up", "down"]:
         raise ValueError("expected up then down labels")
-    for key in ("dataset_id", "panel", "parent_id", "frame_id", "split"):
-        if key in labels and labels[key] != identity[key]:
-            raise ValueError("embedded label identity mismatch")
     data = physical_geometry(labels)
     predicted = _aligned(prediction, data).double() * _EV[prediction.metadata["unit"]]
     data.reference_unit = _graph_unit(labels)

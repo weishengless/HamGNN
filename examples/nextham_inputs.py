@@ -1,10 +1,9 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Request metadata and trusted single-graph loading for the inference examples."""
-import json
 from pathlib import Path
 
 from hamgnn.data.graph_data import NPZGraphDataset
-from hamgnn.models.nextham.prediction_io import frame_fields
+from hamgnn.models.nextham.records import frame_fields, strict_json
 
 
 def add_inputs(parser, *fields):
@@ -23,7 +22,7 @@ def requests(args):
     if args.frame:
         if not all(single.values()):
             raise ValueError(f"--frame requires {', '.join(single)}")
-        row = json.loads(args.frame.read_text(encoding="utf-8"))
+        row = strict_json(args.frame.read_text(encoding="utf-8"))
         return [(dict(frame_fields(row), schema="nhg-frame-v1"), single)]
     if any(single.values()):
         raise ValueError("use only manifest locators with --manifest")
@@ -32,7 +31,7 @@ def requests(args):
         for line in stream:
             if not line.strip():
                 continue
-            row = json.loads(line)
+            row = strict_json(line)
             fields = frame_fields(row)
             if fields["frame_id"] in seen:
                 raise ValueError(f"duplicate frame_id {fields['frame_id']}")
