@@ -23,7 +23,10 @@ def _average(pair, name, *, atol=1.e-6):
     # Match the real-space reference checks before projecting roundoff away.
     # At Gamma, errors from two different images could otherwise cancel.
     a, b = pair.double().unbind(0)
-    if not torch.isfinite(a).all() or not torch.allclose(a, b, atol=atol):
+    # The relative part of allclose depends on its second argument.
+    # Check both directions just as the real-space row traversal does.
+    if (not torch.isfinite(a).all() or not torch.allclose(a, b, atol=atol)
+            or not torch.allclose(b, a, atol=atol)):
         raise ValueError(f"{name} must be finite and Hermitian on active orbitals")
     return (a + b) * .5
 
