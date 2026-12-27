@@ -10,11 +10,10 @@ import torch
 from ...utils.constants import au2ang
 from ..overlap_reference import _graph_unit, _tensor
 from .band_edges import band_edges
-from .prediction_io import (array_digest, basis_id, frame_fields,
-                            physical_blocks_ev, physical_geometry, read_prediction, source_fields,
-                            write_kpair)
+from .input_evidence import CheckedLabels
+from .prediction_io import basis_id, physical_blocks_ev, physical_geometry, read_prediction, write_kpair
 from .reciprocal import assemble_pair
-from .records import check_graph_identity, fractional_point
+from .records import array_digest, check_graph_identity, fractional_point, frame_fields, source_fields
 from .score_receipt import check_export_tolerance
 from .subspace import SubspaceReference
 
@@ -162,8 +161,15 @@ def score_prediction(path, labels, *, frame, source=None, occupied=None, kpoints
     identity = frame_fields(frame)
     if not identity["eligible_matrix"]:
         raise ValueError("frame is ineligible for matrix scoring")
+    checked = labels if isinstance(labels, CheckedLabels) else None
+    if checked is not None:
+        labels = checked.verify(frame, occupied is not None)
     check_graph_identity(labels, frame)
     prediction = read_prediction(path, frame=frame, source=source)
+    if checked is not None:
+        checked.check_prediction(prediction.metadata, prediction.h)
+    elif "input_evidence" in prediction.metadata:
+        raise ValueError("missing label evidence for a pinned prediction")
     if getattr(labels, "spin_order", ["up", "down"]) != ["up", "down"]:
         raise ValueError("expected up then down labels")
     data = physical_geometry(labels)
@@ -187,8 +193,12 @@ def score_prediction(path, labels, *, frame, source=None, occupied=None, kpoints
     receipt = dict(schema="nhg-score-v1", **identity, **source_fields(prediction.metadata),
                    basis_id=basis_id(data), prediction_sha256=prediction.metadata["record_sha256"],
                    label_sha256=array_digest(dict(operands, H_ev=target)),
+                   input_status="pinned" if checked is not None else "unverified",
                    pre_projection_max_abs_ev=dict(prediction=pred_error, label=label_error),
                    matrix=matrix)
+    for seed in ("initialization_seed", "order_seed"):
+        if seed in prediction.metadata:
+            receipt[seed] = prediction.metadata[seed]
     receipt["spectrum"] = _spectrum(data, target, predicted, frame, receipt, occupied, kpoints,
                                     degeneracy_tol, strict_spectrum, kpair_dir)
     return receipt
@@ -310,6 +320,8 @@ def pair_scores(rows):
     for row in rows:
         if row["schema"] != "nhg-score-v1" or row["model_id"] not in ("r2", "nextham4"):
             raise ValueError("expected R2 and four-layer frame scores")
+        if not isinstance(row["seed_id"], str) or row["seed_id"].isdecimal():
+            raise ValueError("use an explicit paired seed label, not a numeric RNG seed")
         pair = groups.setdefault(tuple(row[k] for k in fields), {})
         if row["model_id"] in pair:
             raise ValueError("duplicate score for a frame and seed")

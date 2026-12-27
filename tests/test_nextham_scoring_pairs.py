@@ -73,3 +73,15 @@ def test_summary_can_consume_a_reused_stream_buffer(tmp_path):
     assert entry["pooled"]["mae_ev"] == entry["equal_frame"]["mae_ev"] == 2.
     assert entry["pooled"]["rmse_ev"] == pytest.approx(5**.5)
     assert entry["equal_parent_seed"]["rmse_ev"] == 2.
+
+
+def test_numeric_rng_seeds_do_not_define_a_pair(tmp_path):
+    g = dimer()
+    rows = []
+    for name in ("r2", "nextham4"):
+        path = tmp_path / f"{name}.json"
+        source = dict(R2, model_id=name, seed_id="101", initialization_seed=101, order_seed=42)
+        store(path, g, source=source, unit="eV")
+        rows.append(score_prediction(path, g, frame=FRAME))
+    with pytest.raises(ValueError, match="paired seed"):
+        pair_scores(rows)

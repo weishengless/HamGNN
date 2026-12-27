@@ -122,3 +122,31 @@ def test_cli_duplicate_or_preexisting_outputs(tmp_path):
     error = cli(tmp_path, "predict", *args, success=False)
     assert "FileExistsError" in error.stderr
     assert (tmp_path / "out/f0.npz").read_bytes() == b"partial"
+
+
+def test_pinned_development_cli(run, tmp_path):
+    from test_nextham_inference_a14 import authorize, roster, save_rows
+    from test_nextham_inference_evidence import inputs
+
+    checkpoint, original, expected, _, predictor = run
+    grant = tmp_path / "grant.jsonl"
+    grant_hash = save_rows(grant, roster())
+    frame = authorize(grant, grant_hash)["f0"]
+    record, _ = inputs(tmp_path, frame=frame)
+    private_map = tmp_path / "locations.jsonl"
+    map_hash = save_rows(private_map, [dict(record, grant_sha256=grant_hash)])
+    common = ["--a14-manifest", grant, "--a14-sha256", grant_hash, "--data-version", "mock-v2",
+              "--frame-id", "f0", "--input-map", private_map, "--input-map-sha256", map_hash]
+    cli(tmp_path, "predict", *common, "--checkpoint", checkpoint, "--no-jit-opt",
+        "--output-dir", "verified", guard=original)
+    saved = read_prediction(tmp_path / "verified/f0.json", frame=frame)
+    assert torch.equal(saved.h, expected)
+    assert saved.metadata["input_evidence"]["grant_sha256"] == grant_hash
+    assert saved.metadata["input_evidence"]["input_map_sha256"] == map_hash
+    cli(tmp_path, "score", *common, "--predictions", "verified", "--output-dir", "scores",
+        "--occupied", 51, "--export-frame", "f0", guard=original)
+    row = json.loads((tmp_path / "scores/frames.jsonl").read_text())
+    assert row["input_status"] == "pinned"
+    assert row["prediction_sha256"] == saved.metadata["record_sha256"]
+    assert row["spectrum"]["points"][0]["record_sha256"]
+    assert str(tmp_path) not in json.dumps(row)

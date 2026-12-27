@@ -15,6 +15,7 @@ from torch_geometric.data import Data
 
 from ..overlap_reference import _EV, _HERMITIAN_ATOL_EV, _check_unit, _graph_unit
 from .geometry import FIELDS, masks, validated_geometry
+from .input_evidence import CheckedInputs, physical_h_digest, validate_evidence
 from .records import (array_digest, canonical_bytes, check_graph_identity, frame_fields,
                       record_digest, source_fields, strict_json)
 from .score_receipt import KPAIR_TOL, kpair_fields
@@ -159,30 +160,49 @@ def _native_fields(source):
                 execution={k: execution[k] for k in fields})
 
 
-def _store(path, graph, h, frame, source, unit, **origin):
+def _store(path, graph, h, frame, source, unit, inputs, **origin):
     check_graph_identity(graph, frame)
     identity = dict(**frame_fields(frame), **source_fields(source))
     data = physical_geometry(graph)
     h = torch.as_tensor(h).detach().cpu()
     mask = _checked_mask(data, h, unit)
+    if inputs is not None:
+        if not isinstance(inputs, CheckedInputs):
+            raise ValueError("invalid input evidence")
+        proof = inputs.verify(frame, graph)
+        if origin["origin"] == "external-physical":
+            inputs.check_external(source, h, unit)
+        elif (source.get("input_evidence") != proof
+              or source.get("h_sha256") != physical_h_digest(h, unit)):
+            raise ValueError("native forward and input evidence mismatch")
+        origin["input_evidence"] = proof
+    elif "input_evidence" in source:
+        raise ValueError("missing original input evidence")
+    for seed in ("initialization_seed", "order_seed"):
+        if seed in source:
+            if type(source[seed]) is not int or source[seed] < 0:
+                raise ValueError("RNG seeds must be nonnegative integers")
+            origin[seed] = source[seed]
     arrays = {k: data[k].numpy() for k in (*FIELDS, "cell", "atom_ids") if k in data}
     meta = dict(schema=_SCHEMA, **identity, **_LAYOUT, **origin, unit=unit,
                 length_unit="Bohr", orbital_order=_ORDER, basis_id=basis_id(data),
+                input_status="pinned" if inputs is not None else "unverified",
                 geometry_sha256=array_digest(arrays))
     return _write_pair(path, meta, dict(arrays, mask=mask.numpy(), H=h.numpy()))
 
 
-def write_prediction(path, graph, h, *, frame, provenance):
+def write_prediction(path, graph, h, *, frame, provenance, inputs=None):
     """Save the native output of NextHAMPredictor in the graph's energy unit."""
-    return _store(path, graph, h, frame, provenance, _graph_unit(graph),
+    return _store(path, graph, h, frame, provenance, _graph_unit(graph), inputs,
                   origin="nextham-v2", **_native_fields(provenance))
 
 
-def import_physical_h(path, graph, h, *, frame, source, unit, spin_order, layout, quantity):
+def import_physical_h(path, graph, h, *, frame, source, unit, spin_order, layout, quantity,
+                      inputs=None):
     """Import a physical R2 or other external prediction without any reconstruction."""
     if dict(spin_order=spin_order, layout=layout, quantity=quantity) != _LAYOUT:
         raise ValueError("expected physical_H, onsite_then_directed, up then down")
-    return _store(path, graph, h, frame, source, unit, origin="external-physical")
+    return _store(path, graph, h, frame, source, unit, inputs, origin="external-physical")
 
 
 @dataclass
@@ -213,6 +233,11 @@ def read_prediction(path, *, frame=None, source=None):
         raise ValueError("unknown prediction origin")
     actual = frame_fields(dict(meta, schema="nhg-frame-v1"))
     provenance = source_fields(meta)
+    status = "pinned" if "input_evidence" in meta else "unverified"
+    if meta.get("input_status", "unverified") != status:
+        raise ValueError("inconsistent input evidence status")
+    if "input_evidence" in meta:
+        validate_evidence(meta["input_evidence"], dict(actual, schema="nhg-frame-v1"))
     if frame is not None and actual != frame_fields(frame):
         raise ValueError("prediction and label frame identity mismatch")
     if source is not None and provenance != source_fields(source):

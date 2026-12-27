@@ -5,6 +5,7 @@ from contextlib import nullcontext
 import json
 from pathlib import Path
 
+from hamgnn.models.nextham.input_evidence import InputFiles
 from hamgnn.models.nextham.prediction_io import new_file, source_fields
 from hamgnn.models.nextham.scoring import aggregate_scores, pair_scores, score_prediction
 from hamgnn.models.nextham.records import strict_json
@@ -21,7 +22,8 @@ def _scores(args, items, paired):
     for frame, paths in items:
         if not frame["eligible_matrix"]:
             raise ValueError("frame is ineligible for matrix scoring")
-        labels = trusted_graph(paths["labels"])
+        labels = (paths.load_labels(frame) if isinstance(paths, InputFiles)
+                  else trusted_graph(paths["labels"]))
         reports = []
         frame_id = frame["frame_id"]
         for index, directory in enumerate(args.predictions):

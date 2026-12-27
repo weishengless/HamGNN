@@ -9,8 +9,9 @@ import torch
 from ..continuous_collinear import continuous_collinear, prepare_graphs
 from ..overlap_reference import _CONVENTION, _tensor, _working_unit
 from .geometry import geometry_only
-from .records import check_graph_identity
+from .input_evidence import CheckedInputs, physical_h_digest
 from .model_config import FORMAT_VERSION, MODEL_SEMANTICS, build_model, model_config
+from .records import check_graph_identity
 
 
 _REFERENCE = "1.overlap_reference._extra_state"
@@ -134,8 +135,9 @@ class NextHAMPredictor:
         if self._device.type not in ("cpu", "cuda"):
             raise ValueError("expected a CPU or CUDA device")
         self._model = None
+        self._binding = {}
         self._width = nao_max
-        self._checkpoint = dict(checkpoint_id=digest, seed_id=str(seed),
+        self._checkpoint = dict(checkpoint_id=digest, seed_id=str(seed), initialization_seed=seed,
                                 coefficient_ev=weights[_REFERENCE]["coefficient"],
                                 model_semantics=MODEL_SEMANTICS, exchange_mode="periodic",
                                 reference_mode=weights[_REFERENCE]["mode"],
@@ -177,7 +179,8 @@ class NextHAMPredictor:
         chunk = self._native_chunk()
         execution = dict(grouped=False, orbital_maps=False, chunk_size=chunk, retain_activations=False,
                          amp=False, tf32=False, device=str(self._device), dtype=str(self._dtype))
-        return dict(self._checkpoint, model_id=f"nextham{len(self._model[0].blocks)}", execution=execution)
+        return dict(self._checkpoint, **self._binding, model_id=f"nextham{len(self._model[0].blocks)}",
+                    execution=execution)
 
     def _native_chunk(self):
         rep, head = self._model
@@ -190,9 +193,14 @@ class NextHAMPredictor:
 
     @torch.inference_mode(False)
     @torch.no_grad()
-    def predict(self, graph, *, signed_moments, frame=None):
+    def predict(self, graph, *, signed_moments, frame=None, inputs=None):
         """Return physical H [N+E,2,nao_max²] on the selected device in graph units."""
+        self._binding = {}
         check_graph_identity(graph, frame)
+        if inputs is not None:
+            if not isinstance(inputs, CheckedInputs) or frame is None:
+                raise ValueError("verified prediction requires input evidence and a frame")
+            proof = inputs.verify(frame, graph, signed_moments)
         unit = _working_unit(graph)
         data = geometry_only(graph)
         width = data.reference_orbitals.size(1)
@@ -225,6 +233,8 @@ class NextHAMPredictor:
                                      saturation=self._saturation, exchange_mode="periodic")
         if not torch.isfinite(h).all():
             raise FloatingPointError("nonfinite physical Hamiltonian")
+        if inputs is not None:
+            self._binding = dict(input_evidence=proof, h_sha256=physical_h_digest(h, unit))
         return h
 
 
