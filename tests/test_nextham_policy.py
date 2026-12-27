@@ -168,3 +168,25 @@ def test_zero_gradient_cannot_time_even_with_weight_decay(monkeypatch):
         model.weight, 1 + model.weight.sum() * 0, {}, {}, {}))
     with pytest.raises(ValueError, match="nonzero gradient"):
         bench._step(model, None, None, capture=True)
+
+
+def test_one_pair_is_a_diagnostic_and_cannot_certify_speed(experiment, monkeypatch, capsys):
+    cfg, meta, model, source = experiment
+    train._save(source, model=model.state_dict(), meta=meta, epoch=0)
+    monkeypatch.setattr(bench, "_measure_pair", lambda *a: pytest.fail("too few pairs"))
+    bench.benchmark(cfg, source, chunk_size=3, repeats=1)
+    rows = [json.loads(s) for s in capsys.readouterr().out.splitlines() if s.startswith("{")]
+    assert [x["event"] for x in rows] == ["benchmark", "parity", "diagnostic"]
+    assert rows[1]["passed"] and not rows[2]["timed"]
+    assert all("native_over_candidate" not in row for row in rows)
+
+
+def test_benchmark_checks_the_reference_in_the_model(experiment, monkeypatch):
+    cfg, meta, model, source = experiment
+    weights = model.state_dict()
+    weights["1.overlap_reference._extra_state"]["coefficient"] = 0.
+    train._save(source, meta=meta, model=weights, epoch=0)
+    monkeypatch.setattr(bench, "_trial", lambda *a: pytest.fail("wrong reference reached a trial"))
+    with pytest.raises(ValueError, match="reference mismatch"):
+        bench.benchmark(cfg, source, grouped=True)
+    assert model[1].overlap_reference.coefficient == cfg.coefficient_ev

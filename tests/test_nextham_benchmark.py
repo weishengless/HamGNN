@@ -86,7 +86,7 @@ def test_cli_benchmark_is_read_only_and_matches_gradients(tmp_path, monkeypatch,
         Path("edges.yaml").write_text(yaml.safe_dump(asdict(edge)))
         monkeypatch.setattr(sys, "argv", ["benchmark", "--config", "edges.yaml", "--checkpoint",
                                          str(path), "--grouped", "--orbital-maps", "--chunk-size",
-                                         "3", "--repeats", "1", "--alignment"])
+                                         "3", "--repeats", "3", "--alignment"])
         # Inspect the actual candidate at the alignment pass. The template
         # should regain its original policy when the benchmark returns.
         alignment_pass = bench._alignment
@@ -105,7 +105,7 @@ def test_cli_benchmark_is_read_only_and_matches_gradients(tmp_path, monkeypatch,
     setup, parity, native, candidate, alignment = events
     assert setup["index"] == 1 and setup["epoch"] == 2 and setup["native_chunk_size"] == 4
     assert parity["passed"] and native["preclip_norm"] > 1.
-    assert len(candidate["seconds"]) == len(native["seconds"]) == 1
+    assert len(candidate["seconds"]) == len(native["seconds"]) == 3
     assert candidate["native_over_candidate"] > 0
     assert alignment["ratio"] > 0 and -1. <= alignment["cosine"] <= 1.
     assert model[0].blocks[0].edge_chunk_size == 4 and not model[0].blocks[0].grouped

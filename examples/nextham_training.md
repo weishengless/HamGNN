@@ -322,7 +322,9 @@ timing proceeds.
 | Relative L2 gradient difference before clipping, globally and for each of encoder, attention, trace and head | 1e-3 |
 | L2 difference between updates divided by the native update norm | 5e-3 |
 
-Each repetition times both policies and alternates which runs first.
+Timing requires at least three paired repetitions. With one or two, the
+benchmark reports parity only. Each timed repetition measures both
+policies and alternates which runs first.
 `native` and `candidate` report synchronized forward, objective, backward
 and clipping times, excluding setup, data loading, policy switches and
 optimizer updates. `peak_cuda_mib` is the maximum allocated CUDA memory

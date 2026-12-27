@@ -12,12 +12,14 @@ import torch
 import yaml
 
 from hamgnn.models.nextham.comparison import (
-    compare_gradients, compare_updates, gradient_alignment, gradient_snapshot, parameter_snapshot, update_norm,
+    compare_gradients, compare_updates, gradient_alignment, gradient_snapshot, parameter_snapshot,
+    update_norm,
 )
 from hamgnn.models.overlap_reference import HARTREE_TO_EV
 from .nextham_train import (
     Config, _data_and_meta, _execution_args, _execution_options, _load, _log, _prepare_device,
-    _resolve_execution, configure_execution, learning_rate, loss_components, make_model, total_loss,
+    _resolve_execution, _restore_weights, configure_execution, learning_rate, loss_components,
+    make_model, total_loss,
 )
 
 
@@ -146,7 +148,7 @@ def _trial_model(model, weights):
     policy = dict(grouped=block.grouped, orbital_maps=hasattr(model[1], "_orbital_maps"),
                   retain_activations=not block.recompute, chunk_size=block.edge_chunk_size)
     try:
-        model.load_state_dict(weights, strict=True)
+        _restore_weights(model, weights)
         configure_execution(model)
         yield model.train()
     finally:
@@ -206,6 +208,9 @@ def _compare_and_time(model, item, cfg, lr, options, repeats, alignment):
     _log("parity", native_update_norm=step, **parity)
     if not parity["passed"]:
         raise RuntimeError("candidate failed numerical comparison, see parity event")
+    if repeats < 3:
+        _log("diagnostic", timed=False, reason="timing requires at least three paired repetitions")
+        return
     ref, timed = _measure_pair(model, item, cfg, repeats, options)
     _log("native", loss_ev2=native["loss"], preclip_norm=native["norm"], **ref)
     _log("candidate", loss_ev2=candidate["loss"], preclip_norm=candidate["norm"],
@@ -221,7 +226,8 @@ def main():
     parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--index", type=int, help="training index, defaults to first training row")
-    parser.add_argument("--repeats", type=int, default=3)
+    parser.add_argument("--repeats", type=int, default=3,
+                        help="paired repetitions (one or two check parity without timing)")
     parser.add_argument("--alignment", action="store_true", help="compare matrix and spectral gradients")
     _execution_args(parser)
     args = parser.parse_args()
