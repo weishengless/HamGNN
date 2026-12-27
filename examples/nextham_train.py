@@ -475,8 +475,9 @@ def run(cfg, checkpoint, *, device="cpu", resume=False, evaluate=False, stop_aft
         raise ValueError("choose one of resume, evaluate, init_from or migrate_v1_from")
     if path.exists() and not (resume or evaluate):
         raise FileExistsError(f"{path} already exists, use --resume or a fresh checkpoint path")
-    if stop_after is not None and not 1 <= stop_after <= cfg.epochs:
-        raise ValueError("stop_after must be between 1 and epochs")
+    first = 0 if migrate_v1_from is not None else 1
+    if stop_after is not None and (type(stop_after) is not int or not first <= stop_after <= cfg.epochs):
+        raise ValueError(f"stop_after must be between {first} and epochs")
     device = _prepare_device(device, cfg.seed)
     timer = StageTimer(device, enabled=profile)
     with timer.measure("setup.data"):
@@ -518,9 +519,12 @@ def run(cfg, checkpoint, *, device="cpu", resume=False, evaluate=False, stop_aft
          execution=execution,
          trainable=sum(p.numel() for p in model.parameters() if p.requires_grad),
          coefficient_ev=model[1].overlap_reference.coefficient, weights=cfg.weights, origin=origin)
-    last = stop_after or cfg.epochs
+    last = cfg.epochs if stop_after is None else stop_after
     if evaluate or epoch == 0 or epoch >= last:
         summary = validate(model, data, cfg, device, epoch, timer, phase="initial")
+    if last == 0:  # Explicit migration without a parameter update.
+        _save_epoch(path, meta=meta, epoch=0, model=model, optimizer=optimizer,
+                    origin=origin, execution=execution)
     if not evaluate:
         for current in range(epoch + 1, last + 1):
             train_epoch(model, data, cfg, optimizer, device, current, timer)
@@ -544,7 +548,7 @@ def main():
     parser.add_argument("--profile", action="store_true", help="report synchronized stage timings")
     parser.add_argument("--no-jit-opt", action="store_true", help="disable TorchScript runtime optimization")
     _execution_args(parser)
-    parser.add_argument("--stop-after", type=int, help="absolute epoch, preserving the LR schedule")
+    parser.add_argument("--stop-after", type=int, help="absolute epoch (zero exports migrated weights only)")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--resume", action="store_true")
     mode.add_argument("--evaluate", action="store_true")
