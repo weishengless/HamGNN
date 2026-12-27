@@ -481,3 +481,38 @@ extension and can only run as unverified input.
 ```bash
 python -m pytest -q tests/test_nextham_inference*.py tests/test_nextham_scoring*.py
 ```
+
+### Reproduce the synthetic filling boundary
+
+```bash
+python -m examples.nextham_boundary_fixture --output-dir boundary-pairs
+```
+
+Both producers emit `frozen/expected.json` keyed by the intent file stem.
+The boundary command creates a separate set of 12 Γ pencils. Give a reader
+the first printed pin for `frozen/frames.jsonl`, the intent (for example
+`frozen/cross-threshold-0.json`) and its `incoming/cross-threshold/k0000.json`.
+The score preserves both raw gaps in eV, both occupied up ranges and the
+nullable predicted margin evaluated at the reference counts. A common
+orthogonal rotation uses the eleventh QR factor of successive 3×3 normal
+draws with NumPy seed 110. In the cross-spin controls, S = I₃, N = 1 and
+the down levels are (0, 1, 2) eV plus δ. At δ = 9e-9 eV the up range is
+[0, 1] and the margin is undefined. At δ = 1.1e-8 eV it is [1, 1] with a
+positive margin. The raw count at δ = 1e-8 eV can depend on rounding.
+
+`frozen/classifications.json` keeps the raw result at τ = 1e-8 eV. For
+these small synthetic inputs only, it diagnoses sensitivity at τ ± 1e-12 eV.
+For each pencil it follows consecutive joint-level spacings through both
+sides of the filling, including chains. `after_level` is one-based and
+`distance_ev` is spacing minus τ. `affected` lists only decisions that
+change between the two brackets. A same-spin tie can make a projector
+ambiguous while leaving its spin counts and the margin defined. A tie in
+the prediction alone cannot invalidate reference counts. This diagnostic
+leaves the solver, file tolerance and historical scores unchanged.
+
+The producer reports cross-solver comparison as `not_checked`. Use the
+second printed pin only for the deliberate negative control
+`frozen/inconsistent.jsonl` with `unrelated-0.json` and the `unrelated`
+pair. Its prediction gap is increased by 0.001 eV. The file identity still
+verifies, but an independent solve must reject the scalar even though a
+different part of the spectrum contains a threshold tie.

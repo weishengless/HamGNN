@@ -14,6 +14,7 @@ from hamgnn.models.nextham.input_evidence import (
 )
 from hamgnn.models.nextham.prediction_io import import_physical_h, new_file
 from hamgnn.models.nextham.records import canonical_bytes, frame_fields, record_digest
+from hamgnn.models.nextham.score_receipt import KPAIR_TOL, select_record_sha256
 from hamgnn.models.nextham.scoring import score_prediction
 
 
@@ -38,23 +39,28 @@ def _cases():
             yield "same-" + name, np.stack([np.diag(x) for x in np.transpose(levels)]), np.eye(2), 1
 
 
-def _registered_example(root, frame, h, s):
+def _registered_example(root, frame, h, s, prediction):
     periodic = frame["frame_id"] == "periodic"
     e = 2 if periodic else 0
+    d = len(s)
+    width = d * d
     shift = np.array([[1, 0, 0], [-1, 0, 0]], dtype=np.int64)[:e]
     cell = 6. * np.eye(3)
     geom = dict(z=np.array([1]), atom_ids=np.array([7]), pos=np.zeros((1, 3)), cell=cell,
                 edge_index=np.zeros((2, e), dtype=np.int64), cell_shift=shift, nbr_shift=shift @ cell,
-                inv_edge_idx=np.arange(e)[::-1].copy(), reference_orbitals=np.ones((1, 2), bool),
+                inv_edge_idx=np.arange(e)[::-1].copy(), reference_orbitals=np.ones((1, d), bool),
                 reference_unit="eV", frame_id=frame["frame_id"])
     # Assign independent synthetic geometry inputs without consulting h or s.
-    graph = dict(geom, Hon0=np.zeros((1, 4)), Hoff0=np.zeros((e, 4)), h0_independent=True,
-                 Sgon=np.eye(2).reshape(1, 4), Sgoff=np.zeros((e, 4)))
+    graph = dict(geom, Hon0=np.zeros((1, width)), Hoff0=np.zeros((e, width)), h0_independent=True,
+                 Sgon=np.eye(d).reshape(1, width), Sgoff=np.zeros((e, width)))
     moments = np.array([1.])
-    hop = np.array([[[.1, .2], [0., .1]], [[.1, 0.], [.05, .1]]])
-    off = np.stack((hop, hop.swapaxes(-1, -2)))[:e].reshape(e, 2, 4)
-    labels = dict(geom, Hon=h.reshape(1, 2, 4), Hoff=off, Son=s.reshape(1, 4), Soff=np.zeros((e, 4)))
-    physical = np.concatenate((labels["Hon"], off))
+    off = np.zeros((e, 2, width))
+    if periodic:
+        hop = np.array([[[.1, .2], [0., .1]], [[.1, 0.], [.05, .1]]])
+        off = np.stack((hop, hop.swapaxes(-1, -2))).reshape(e, 2, width)
+    labels = dict(geom, Hon=h.reshape(1, 2, width), Hoff=off, Son=s.reshape(1, width),
+                  Soff=np.zeros((e, width)))
+    physical = np.concatenate((prediction.reshape(1, 2, width), off))
     np.savez(root / "graph.npz", graph={0: graph})
     np.savez(root / "labels.npz", graph={0: labels})
     np.save(root / "moments.npy", moments)
@@ -72,7 +78,7 @@ def _registered_example(root, frame, h, s):
     return files, physical
 
 
-def export_fixture(output):
+def export_cases(output, cases, dataset_id):
     """Freeze trusted intents and the score receipt separately from the incoming pairs."""
     output = Path(output)
     output.mkdir(parents=True, exist_ok=False)
@@ -80,14 +86,15 @@ def export_fixture(output):
     frozen.mkdir()
     (output / "producer").mkdir()
     receipt = frozen / "frames.jsonl"
+    intents = {}
     with new_file(receipt) as stream:
-        for name, h, s, occupied in _cases():
-            frame = dict(schema="nhg-frame-v1", dataset_id="demo-r1", panel="synthetic", parent_id="p0",
+        for name, h, prediction, s, occupied in cases:
+            frame = dict(schema="nhg-frame-v1", dataset_id=dataset_id, panel="synthetic", parent_id="p0",
                          frame_id=name, split="val", exposure="seen", eligible_matrix=True,
                          eligible_spectrum=True, reason_codes=[])
             mesh = [[.25, 0., 0.], [-.25, 0., 0.]] if name == "periodic" else [[0., 0., 0.]]
             with TemporaryDirectory() as work:
-                files, physical = _registered_example(Path(work), frame, h, s)
+                files, physical = _registered_example(Path(work), frame, h, s, prediction)
                 packet = files.load_inputs(frame)
                 path = output / "producer" / (name + ".json")
                 import_physical_h(path, packet.graph, physical, frame=frame, source=_SOURCE,
@@ -99,11 +106,28 @@ def export_fixture(output):
             # Build the intended identity on the producer side, without reading incoming files.
             for i, k in enumerate(mesh):
                 intent = dict(**frame_fields(frame), **_SOURCE, k_frac=k, occupied=occupied,
-                              basis_id=row["basis_id"], degeneracy_tol_ev=1.e-8,
+                              basis_id=row["basis_id"], degeneracy_tol_ev=KPAIR_TOL,
                               prediction_sha256=row["prediction_sha256"], label_sha256=row["label_sha256"])
-                (frozen / f"{name}-{i}.json").write_bytes(canonical_bytes(intent) + b"\n")
+                key = f"{name}-{i}"
+                intents[key] = intent
+                (frozen / f"{key}.json").write_bytes(canonical_bytes(intent) + b"\n")
             stream.write(canonical_bytes(row) + b"\n")
-    return _sha(receipt)
+    pin = _sha(receipt)
+    expected = {}
+    for key, intent in intents.items():
+        expected[key] = select_record_sha256(
+            receipt, receipt_sha256=pin, frame=dict(intent, schema="nhg-frame-v1"), source=_SOURCE,
+            occupied=intent["occupied"], k_frac=intent["k_frac"], basis_id=intent["basis_id"],
+            prediction_sha256=intent["prediction_sha256"], label_sha256=intent["label_sha256"],
+            degeneracy_tol_ev=intent["degeneracy_tol_ev"])
+    (frozen / "expected.json").write_bytes(canonical_bytes(expected) + b"\n")
+    return pin
+
+
+def export_fixture(output):
+    """Produce the original nine points, separately from the boundary controls."""
+    cases = ((name, h, h, s, occupied) for name, h, s, occupied in _cases())
+    return export_cases(output, cases, "demo-r1")
 
 
 if __name__ == "__main__":
