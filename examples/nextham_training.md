@@ -115,12 +115,14 @@ and files and a **new** destination. Only this explicit mode accepts v1.
 
 ```bash
 python -m examples.nextham_train --config baseline.yaml \
-    --migrate-v1-from legacy.pt --checkpoint runs/migrated.pt
+    --migrate-v1-from legacy.pt --checkpoint runs/migrated.pt --stop-after 0
 ```
 
 Migration loads compatible model weights and the reference coefficient,
 validates at epoch zero under the new semantics and starts a new AdamW
-and schedule. The origin includes the source path, SHA-256, format, epoch
+and schedule. With `--stop-after 0` the new file contains the unchanged
+weights and an empty optimizer state. Omit the stop limit to train
+immediately, or use `--resume` later on the new file. The origin includes the source path, SHA-256, format, epoch
 and destination semantics. A v1 file cannot identify the original forward
 rule. Use its original revision for historical comparisons.
 
