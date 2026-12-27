@@ -1,22 +1,26 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Score completed physical H files against separate trusted OpenMX labels."""
 import argparse
+from contextlib import nullcontext
 import json
 from pathlib import Path
 
 from hamgnn.models.nextham.prediction_io import new_file, source_fields
-from hamgnn.models.nextham.scoring import aggregate_scores, score_prediction
+from hamgnn.models.nextham.scoring import aggregate_scores, pair_scores, score_prediction
 from .nextham_inputs import add_inputs, requests, trusted_graph
 
 
-def _scores(args, items):
+def _scores(args, items, paired):
     sources = {}
     for directory in args.predictions:
         marker = directory / ".complete.json"
         if marker.exists():
             sources[directory] = source_fields(json.loads(marker.read_text(encoding="utf-8")))
     for frame, paths in items:
+        if not frame["eligible_matrix"]:
+            raise ValueError("frame is ineligible for matrix scoring")
         labels = trusted_graph(paths["labels"])
+        reports = []
         frame_id = frame["frame_id"]
         for index, directory in enumerate(args.predictions):
             out = None
@@ -29,7 +33,11 @@ def _scores(args, items):
             sources[directory] = source_fields(row)
             if out is not None:
                 row["kpair_directory"] = out.relative_to(args.output_dir).as_posix()
+            reports.append(row)
             yield row
+        if paired is not None:
+            for pair in pair_scores(reports):
+                paired.write(json.dumps(pair, allow_nan=False).encode("utf-8") + b"\n")
         del labels
 
 
@@ -38,6 +46,7 @@ def main():
     add_inputs(parser, "labels")
     parser.add_argument("--predictions", type=Path, action="append", required=True,
                         help="directory with <frame_id>.json pairs, repeat for other models or seeds")
+    parser.add_argument("--paired", action="store_true", help="require complete R2/nextham4 pairs by seed")
     parser.add_argument("--occupied", type=int, help="total occupied levels over both spins")
     parser.add_argument("--kpoint", nargs=3, type=float, action="append", help="fractional k, repeatable")
     parser.add_argument("--degeneracy-tol", type=float, default=1e-8, help="eV")
@@ -48,9 +57,10 @@ def main():
     if set(args.export_frame) - {frame["frame_id"] for frame, _ in items}:
         parser.error("unknown export frame")
     args.output_dir.mkdir(parents=True, exist_ok=False)
-    with new_file(args.output_dir / "frames.jsonl") as stream:
+    pairs = new_file(args.output_dir / "pairs.jsonl") if args.paired else nullcontext()
+    with new_file(args.output_dir / "frames.jsonl") as stream, pairs as paired:
         def records():
-            for row in _scores(args, items):
+            for row in _scores(args, items, paired):
                 stream.write(json.dumps(row, allow_nan=False).encode("utf-8") + b"\n")
                 yield row
         summary = aggregate_scores(records())

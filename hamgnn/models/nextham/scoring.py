@@ -10,8 +10,8 @@ from ...utils.constants import au2ang
 from ..overlap_reference import _EV, _graph_unit, _tensor, physical_blocks
 from .band_edges import band_edges
 from .geometry import masks
-from .prediction_io import (basis_id, fractional_point, frame_fields, physical_geometry,
-                            read_prediction, source_fields, write_kpair)
+from .prediction_io import (array_digest, basis_id, fractional_point, frame_fields,
+                            physical_geometry, read_prediction, source_fields, write_kpair)
 from .reciprocal import assemble_pair
 from .subspace import SubspaceReference
 
@@ -174,8 +174,11 @@ def score_prediction(path, labels, *, frame, source=None, occupied=None, kpoints
     matrix = _matrix(data, predicted - target, torch.cat((on, off)).flatten(1))
     spectrum = _spectrum(data, labels, target, predicted, frame, prediction.metadata, occupied,
                          kpoints, degeneracy_tol, strict_spectrum, kpair_dir)
+    # Bind model comparisons to identical ordered geometry and target operands.
+    operands = {k: data[k] for k in data.keys() if k not in ("Hon", "Hoff", "reference_unit")}
     return dict(schema="nhg-score-v1", **identity, **source_fields(prediction.metadata),
                 basis_id=basis_id(data), prediction_sha256=prediction.metadata["record_sha256"],
+                label_sha256=array_digest(dict(operands, H_ev=target)),
                 matrix=matrix, spectrum=spectrum)
 
 
@@ -237,3 +240,60 @@ def aggregate_scores(rows):
         result.append(dict(zip(fields, key), frames=len(rows), matrix=matrix,
                            checkpoints={r["seed_id"]: r["checkpoint_id"] for r in rows}))
     return result
+
+
+def _paired_points(left, right):
+    keys = ("status", "occupied", "degeneracy_tol_ev", "reason")
+    if any(left.get(k) != right.get(k) for k in keys):
+        raise ValueError("different spectral requests for the same frame")
+
+    def by_coordinate(spectrum):
+        points = spectrum.get("points", [])
+        index = {tuple(p["k_frac"]): p for p in points}
+        if len(index) != len(points):
+            raise ValueError("duplicate k point")
+        return index
+
+    a, b = by_coordinate(left), by_coordinate(right)
+    if a.keys() != b.keys():
+        raise ValueError("missing paired k point")
+    points = []
+    for k in sorted(a):
+        if any(a[k][key] != b[k][key] for key in ("reference_up", "reference_gap_ev")):
+            raise ValueError("different reference spectra")
+        points.append(dict(k_frac=list(k), occupied=left["occupied"], r2=a[k], nextham4=b[k]))
+    return points
+
+
+def pair_scores(rows):
+    """Match R2 and four-layer scores by identity, retaining both checkpoint IDs."""
+    fields = ("dataset_id", "panel", "split", "exposure", "parent_id", "frame_id", "seed_id")
+    groups = {}
+    for row in rows:
+        if row["schema"] != "nhg-score-v1" or row["model_id"] not in ("r2", "nextham4"):
+            raise ValueError("expected R2 and four-layer frame scores")
+        pair = groups.setdefault(tuple(row[k] for k in fields), {})
+        if row["model_id"] in pair:
+            raise ValueError("duplicate score for a frame and seed")
+        pair[row["model_id"]] = row
+    output = []
+    for key, pair in sorted(groups.items()):
+        if len(pair) != 2:
+            raise ValueError("missing paired model score")
+        a, b = pair["r2"], pair["nextham4"]
+        if a["basis_id"] != b["basis_id"] or a["label_sha256"] != b["label_sha256"]:
+            raise ValueError("different label or basis for paired scores")
+        delta = {}
+        for region, channels in a["matrix"].items():
+            delta[region] = {}
+            for name, left in channels.items():
+                right = b["matrix"][region][name]
+                if left["count"] != right["count"]:
+                    raise ValueError("different active-entry counts")
+                value = right["mae_ev"] - left["mae_ev"] if left["count"] else None
+                delta[region][name] = value
+        output.append(dict(zip(fields, key), r2=source_fields(a), nextham4=source_fields(b),
+                           basis_id=a["basis_id"], label_sha256=a["label_sha256"],
+                           mae_delta_ev=delta, spectrum_status=a["spectrum"]["status"],
+                           points=_paired_points(a["spectrum"], b["spectrum"])))
+    return output

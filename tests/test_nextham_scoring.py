@@ -212,3 +212,39 @@ def test_distinguish_pooled_frame_parent_and_seed_means(tmp_path):
     for duplicate in (rows[0], dict(rows[0], checkpoint_id="other"), dict(rows[0], parent_id="p2")):
         with pytest.raises(ValueError):
             aggregate_scores([*rows, duplicate])
+
+
+def test_signed_margin_and_uncentered_matrix_at_a_crossing(tmp_path):
+    g = dimer()
+    g.Son = torch.eye(2, dtype=torch.float64).reshape(1, 4)
+    g.Hon = g.Son[:, None] * g.Hon.new_tensor([[-1.], [1.]])
+    path = tmp_path / "crossing.json"
+    store(path, g, g.Hon.flip(1) + .25 * g.Son[:, None], unit="eV")
+    row = score_prediction(path, g, frame=FRAME, occupied=2)
+    p, = row["spectrum"]["points"]
+    assert p["reference_up"] == [2, 2] and p["prediction_up"] == [0, 0]
+    assert p["margin_ev"] == -2 and p["reference_gap_ev"] == p["prediction_gap_ev"] == 2
+    assert p["edge_rmse_ev"] == 2
+    assert row["matrix"]["onsite"]["both"]["mean_error_ev"] == .125
+
+
+@pytest.mark.parametrize("bad", [
+    dict(occupied=True), dict(occupied=4), dict(kpoints=[]), dict(kpoints=[[.2, True, 0]]),
+    dict(kpoints=[[0, 0, 0]] * 2), dict(kpoints=[[0, 0, float("nan")]]),
+    dict(occupied=None, strict_spectrum=True), dict(degeneracy_tol=float("inf")),
+])
+def test_invalid_spectral_requests(tmp_path, bad):
+    g = dimer()
+    path = tmp_path / "bad.json"
+    store(path, g, unit="eV")
+    with pytest.raises(ValueError):
+        score_prediction(path, g, frame=FRAME, **dict(dict(occupied=2), **bad))
+
+
+def test_invalid_physical_overlap_is_not_repaired(tmp_path):
+    g = dimer()
+    path = tmp_path / "bad.json"
+    store(path, g, unit="eV")
+    g.Son[0, 0] = -1.
+    with pytest.raises(ValueError, match="positive definite"):
+        score_prediction(path, g, frame=FRAME, occupied=2)

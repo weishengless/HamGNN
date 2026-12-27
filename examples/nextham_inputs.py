@@ -43,6 +43,8 @@ def requests(args):
             items.append((dict(fields, schema="nhg-frame-v1"), paths))
     if not items:
         raise ValueError("empty manifest")
+    if len({frame["dataset_id"] for frame, _ in items}) != 1:
+        raise ValueError("one data version per manifest is required")
     return items
 
 

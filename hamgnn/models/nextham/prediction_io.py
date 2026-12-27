@@ -14,7 +14,7 @@ import numpy as np
 import torch
 from torch_geometric.data import Data
 
-from ..overlap_reference import _EV, _HERMITIAN_ATOL_EV, _check_unit
+from ..overlap_reference import _EV, _HERMITIAN_ATOL_EV, _check_unit, _graph_unit
 from .geometry import FIELDS, masks, validated_geometry
 
 
@@ -112,18 +112,18 @@ def _arrays(path, meta):
             return {k: torch.from_numpy(archive[k]) for k in names}
 
 
-def _array_digest(arrays):
+def array_digest(arrays):
     digest = hashlib.sha256()
     for name, value in sorted(arrays.items()):
         array = np.ascontiguousarray(value)
         digest.update(_json_bytes([name, str(array.dtype), array.shape]))
-        digest.update(array.tobytes())
+        digest.update(array.reshape(-1).view(np.uint8))
     return digest.hexdigest()
 
 
 def basis_id(data):
     """Fingerprint the basis in the actual (possibly label-aligned) row order."""
-    return "openmx-" + _array_digest(dict(z=data.z, slots=data.reference_orbitals))
+    return "openmx-" + array_digest(dict(z=data.z, slots=data.reference_orbitals))
 
 
 def physical_geometry(graph):
@@ -180,14 +180,12 @@ def _store(path, graph, h, frame, source, unit, **origin):
     arrays = {k: data[k].numpy() for k in (*FIELDS, "cell", "atom_ids") if k in data}
     meta = dict(schema=_SCHEMA, **identity, **_LAYOUT, **origin, unit=unit,
                 length_unit="Bohr", orbital_order=_ORDER, basis_id=basis_id(data),
-                geometry_sha256=_array_digest(arrays))
+                geometry_sha256=array_digest(arrays))
     return write_pair(path, meta, dict(arrays, mask=mask.numpy(), H=h.numpy()))
 
 
 def write_prediction(path, graph, h, *, frame, provenance):
     """Save the native output of NextHAMPredictor in the graph's energy unit."""
-    from ..overlap_reference import _graph_unit
-
     return _store(path, graph, h, frame, provenance, _graph_unit(graph),
                   origin="nextham-v2", **_native_fields(provenance))
 
@@ -234,7 +232,7 @@ def read_prediction(path, *, frame=None, source=None):
     arrays = _arrays(path, meta)
     h, mask = arrays.pop("H"), arrays.pop("mask")
     data = physical_geometry(Data(**arrays))
-    if meta.get("geometry_sha256") != _array_digest(arrays) or meta.get("basis_id") != basis_id(data):
+    if meta.get("geometry_sha256") != array_digest(arrays) or meta.get("basis_id") != basis_id(data):
         raise ValueError("geometry or basis identity mismatch")
     if mask.dtype != torch.bool or not torch.equal(mask, _checked_mask(data, h, meta.get("unit"))):
         raise ValueError("prediction mask disagrees with active slots")
