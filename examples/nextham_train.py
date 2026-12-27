@@ -117,29 +117,64 @@ def make_model(data, cfg):
     return torch.nn.ModuleList([rep, head])
 
 
-def configure_execution(model, *, grouped=False, orbital_maps=False, retain_activations=False,
-                        chunk_size=None):
-    """Select runtime kernels after loading weights, without changing the model config."""
-    from hamgnn.models.continuous_collinear import configure_orbital_maps
-
+def _resolve_execution(configured, *, grouped=False, orbital_maps=False,
+                       retain_activations=False, chunk_size=None):
+    """Resolve all runtime overrides against the representation's original chunk size."""
     if not all(type(v) is bool for v in (grouped, orbital_maps, retain_activations)):
         raise ValueError("execution switches must be boolean")
-    if chunk_size is not None and (type(chunk_size) is not int or chunk_size < 1):
+    size = configured if chunk_size is None else chunk_size
+    if size is not None and (type(size) is not int or size < 1):
         raise ValueError("chunk_size must be a positive integer")
+    return dict(grouped=grouped, orbital_maps=orbital_maps, chunk_size=size,
+                retain_activations=retain_activations and size is not None)
+
+
+def configure_execution(model, **options):
+    """Low-level switch for numerical experiments, including unsafe candidates."""
+    from hamgnn.models.continuous_collinear import configure_orbital_maps
+
+    configured = model[0].blocks[0].configured_chunk_size if model is not None else None
+    policy = _resolve_execution(configured, **options)
     rep, head = model
     for block in rep.blocks:
-        size = block.configured_chunk_size if chunk_size is None else chunk_size
-        block.configure_execution(grouped=grouped, recompute=not retain_activations,
-                                  edge_chunk_size=size)
-    configure_orbital_maps(head, enabled=orbital_maps)
+        block.configure_execution(grouped=policy["grouped"],
+                                  recompute=not policy["retain_activations"],
+                                  edge_chunk_size=policy["chunk_size"])
+    configure_orbital_maps(head, enabled=policy["orbital_maps"])
+
+
+def _training_execution(model, **options):
+    """Choose once, before validation, training or calibration. Never switch mid-run."""
+    configured = model[0].blocks[0].configured_chunk_size
+    requested = _resolve_execution(configured, **options)
+    # Both regrouping and repartitioning alone can amplify FP32 rounding.
+    # Passing a benchmark on one graph cannot certify other inputs or steps.
+    if next(model.parameters()).dtype == torch.float32 and (
+            requested["grouped"] or requested["chunk_size"] != configured):
+        native = _resolve_execution(configured)
+        configure_execution(model, **native)
+        reason = "FP32 grouping and chunk overrides are benchmark-only. Using native YAML policy."
+        return dict(native, requested=requested, fallback_reason=reason)
+    configure_execution(model, **requested)
+    return requested
+
+
+def _check_training_execution(model):
+    """Prevent direct epoch or validation calls from bypassing the runner's policy."""
+    for rep in model.children():
+        if isinstance(rep, NextHAMRepresentation) and rep.centers.dtype == torch.float32:
+            if any(b.grouped or b.edge_chunk_size != b.configured_chunk_size for b in rep.blocks):
+                raise ValueError("unverified FP32 execution policy, use the benchmark for comparisons")
 
 
 def _execution_args(parser):
-    parser.add_argument("--grouped", action="store_true", help="group attention products by input irrep")
+    parser.add_argument("--grouped", action="store_true",
+                        help="benchmark grouped attention (FP32 training falls back to native)")
     parser.add_argument("--orbital-maps", action="store_true", help="precompute OpenMX output transforms")
     parser.add_argument("--retain-activations", action="store_true",
                         help="keep chunk activations instead of replaying them in backward (higher memory)")
-    parser.add_argument("--chunk-size", type=int, help="override the configured attention chunk size")
+    parser.add_argument("--chunk-size", type=int,
+                        help="override chunk size in benchmarks (FP32 training keeps the YAML size)")
 
 
 def _execution_options(args):
@@ -235,6 +270,7 @@ def _mean(rows):
 
 @torch.no_grad()
 def validate(model, data, cfg, device, epoch, timer=None, phase="validation"):
+    _check_training_execution(model)
     model.eval()
     timer = timer or StageTimer(device)
     rows = []
@@ -265,6 +301,7 @@ def learning_rate(cfg, step, steps):
 
 
 def train_epoch(model, data, cfg, optimizer, device, epoch, timer=None):
+    _check_training_execution(model)
     model.train()
     timer = timer or StageTimer(device)
     rng = torch.Generator().manual_seed(cfg.seed + epoch)
@@ -454,12 +491,9 @@ def run(cfg, checkpoint, *, device="cpu", resume=False, evaluate=False, stop_aft
                 if resume:
                     optimizer.load_state_dict(state["optimizer"])
             del state
-    execution = dict(grouped=grouped, orbital_maps=orbital_maps,
-                     retain_activations=retain_activations, chunk_size=chunk_size)
-    if any(execution.values()) or chunk_size is not None:
-        with timer.measure("setup.execution"):
-            configure_execution(model, **execution)
-    execution["chunk_size"] = model[0].blocks[0].edge_chunk_size
+    with timer.measure("setup.execution"):
+        execution = _training_execution(model, grouped=grouped, orbital_maps=orbital_maps,
+                                        retain_activations=retain_activations, chunk_size=chunk_size)
     _log("setup", epoch=epoch, device=str(device), train=len(data.train_idx), val=len(data.val_idx),
          execution=execution,
          trainable=sum(p.numel() for p in model.parameters() if p.requires_grad),

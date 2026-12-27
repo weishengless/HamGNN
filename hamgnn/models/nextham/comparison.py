@@ -71,6 +71,16 @@ def compare_gradients(native, candidate):
     return {key: _relative(*pair) for key, pair in totals.items()}
 
 
+def update_norm(initial, after):
+    """Actual L2 step in parameter space, including rounding in the optimizer."""
+    squares = []
+    for name, (start, end) in _rows(initial, after):
+        if start is None or end is None:
+            raise ValueError(f"missing parameter value for {name}")
+        squares.append(_squared(end - start))
+    return math.sqrt(math.fsum(squares))
+
+
 def compare_updates(initial, native_after, candidate_after):
     """Normalize the final parameter difference by the native step size."""
     error = reference = 0.

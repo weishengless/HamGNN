@@ -87,6 +87,17 @@ def test_cli_benchmark_is_read_only_and_matches_gradients(tmp_path, monkeypatch,
         monkeypatch.setattr(sys, "argv", ["benchmark", "--config", "edges.yaml", "--checkpoint",
                                          str(path), "--grouped", "--orbital-maps", "--chunk-size",
                                          "3", "--repeats", "1", "--alignment"])
+        # Inspect the actual candidate at the alignment pass. The template
+        # should regain its original policy when the benchmark returns.
+        alignment_pass = bench._alignment
+
+        def check_alignment(active, *args):
+            assert active is model
+            assert active[0].blocks[0].edge_chunk_size == 3 and active[0].blocks[0].grouped
+            assert active[0].blocks[0].recompute and hasattr(active[1], "_orbital_maps")
+            return alignment_pass(active, *args)
+
+        monkeypatch.setattr(bench, "_alignment", check_alignment)
         bench.main()
     assert path.read_bytes() == before
     torch.testing.assert_close(start, bench.parameter_snapshot(model), atol=0, rtol=0)
@@ -97,8 +108,5 @@ def test_cli_benchmark_is_read_only_and_matches_gradients(tmp_path, monkeypatch,
     assert len(candidate["seconds"]) == len(native["seconds"]) == 1
     assert candidate["native_over_candidate"] > 0
     assert alignment["ratio"] > 0 and -1. <= alignment["cosine"] <= 1.
-    assert model[0].blocks[0].edge_chunk_size == 3 and model[0].blocks[0].grouped
-    assert model[0].blocks[0].recompute and hasattr(model[1], "_orbital_maps")
-    train.configure_execution(model)
     assert model[0].blocks[0].edge_chunk_size == 4 and not model[0].blocks[0].grouped
     assert not hasattr(model[1], "_orbital_maps")

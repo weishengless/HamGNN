@@ -270,7 +270,10 @@ python -m examples.nextham_benchmark --device cuda \
 
 Both the benchmark and `examples.nextham_train` accept these optional flags.
 With no flags the trainer uses the original operators and YAML chunk size.
-The benchmark requires at least one change to this policy.
+The benchmark runs the requested candidate and refuses timing unless the
+effective execution differs from native. It counts attention rows including
+onsite loops. For example, 256 and 1024 each give one replayed chunk for
+seven rows. Retaining activations alone has no effect without chunking.
 
 | Flag | Effect |
 | --- | --- |
@@ -278,6 +281,22 @@ The benchmark requires at least one change to this policy.
 | `--orbital-maps` | Apply precomputed transforms for OpenMX H and W blocks and scalar J indices. |
 | `--chunk-size N` | Override the number of attention rows per chunk. Larger chunks can increase peak memory. Attention normalization still spans the full neighborhood. |
 | `--retain-activations` | Skip backward recomputation for chunked attention. This can cost substantial memory. Measure the default first. |
+
+**FP32 restriction.** In the four-layer [strained iodine test](../tests/test_nextham_iodine.py)
+both grouping alone and changing the attention partition alone can exceed
+the limits below. In FP32 the trainer falls back to the complete native
+policy (original operators, YAML chunk size, replay when chunked) if
+grouping or a different chunk size is requested. This applies to fresh
+runs, resume, initialization, migration and evaluation before the first
+forward. The setup event and checkpoint record the actual execution flags
+and, on fallback, the requested policy and reason. To choose a different
+native chunk size for a new experiment set it in the model configuration
+and establish a new baseline. Check memory before doing so.
+
+The raw `configure_execution` hook remains available for controlled
+numerical comparisons. A passing benchmark applies only to that graph,
+model state, device, precision and policy. It cannot authorize grouping
+on a different graph or after another optimizer step.
 
 These options leave the YAML, parameter keys and optimizer layout unchanged.
 The trainer records the execution choices in the checkpoint for reference.
@@ -290,7 +309,11 @@ graph, fixed `kpoint` (even with `train_kpoints`) and model weights with
 TorchScript runtime optimization disabled. Each warm-up takes one fresh
 AdamW step at the initial scheduled learning rate, clips the gradient
 norm to 1 and restores the original parameters. No checkpoint is written.
-The `parity` event must pass all four checks before timing proceeds.
+A finite positive native loss, a nonzero finite gradient and a finite
+nonzero native parameter update are required. The pre-clipping norm
+alone cannot detect an AdamW step rounded to zero. The `parity` event
+reports the native update norm and must pass all four checks before
+timing proceeds.
 
 | Error | Limit |
 | --- | --- |

@@ -1,0 +1,170 @@
+# SPDX-License-Identifier: GPL-3.0-only
+"""Distinguish a local numerical comparison from permission to use a training policy."""
+from dataclasses import replace
+import json
+
+import pytest
+import torch
+
+from examples import nextham_benchmark as bench
+from examples import nextham_train as train
+from hamgnn.models.nextham.grouped import GroupedProduct
+from test_nextham_checkpoints import legacy_meta, small_config
+
+
+@pytest.mark.parametrize("configured,options", [
+    (4, {"chunk_size": 4}), (256, {"chunk_size": 256}),
+    (None, {"retain_activations": True}), (256, {"chunk_size": 1024}),
+    (None, {"chunk_size": 1024, "retain_activations": True}),
+])
+def test_no_timing_for_the_same_partition_and_replay(tmp_path, monkeypatch, configured, options):
+    cfg = small_config(tmp_path, coefficient_ev=-12.)
+    cfg.model["edge_chunk_size"] = configured
+    source = tmp_path / "source.pt"
+    _, meta = train._data_and_meta(cfg)
+    torch.save(dict(epoch=0, meta=meta), source)
+    before = source.read_bytes()
+    monkeypatch.setattr(bench, "make_model", lambda *a: pytest.fail("attempted A/A trial"))
+    with pytest.raises(ValueError, match="same effective"):
+        bench.benchmark(cfg, source, **options)
+    assert source.read_bytes() == before
+
+
+def test_benchmark_refuses_v1_before_creating_model(tmp_path, monkeypatch):
+    cfg = small_config(tmp_path)
+    source = tmp_path / "v1.pt"
+    torch.save({"meta": legacy_meta(cfg)}, source)
+    before = source.read_bytes()
+    monkeypatch.setattr(bench, "make_model", lambda *a: pytest.fail("past checkpoint guard"))
+    with pytest.raises(ValueError, match="version 1"):
+        bench.benchmark(cfg, source, grouped=True)
+    assert source.read_bytes() == before
+
+
+@pytest.fixture
+def experiment(tmp_path, monkeypatch):
+    cfg = small_config(tmp_path, coefficient_ev=-12.)
+    with torch.random.fork_rng(devices=[]), torch.jit.optimized_execution(False):
+        torch.manual_seed(cfg.seed)
+        data, meta = train._data_and_meta(cfg)
+        model = train.make_model(data, cfg)
+        monkeypatch.setattr(train, "make_model", lambda *a: model)
+        monkeypatch.setattr(bench, "make_model", lambda *a: model)
+        yield cfg, meta, model, tmp_path / "source.pt"
+
+
+def test_benchmark_refuses_an_adamw_step_rounded_to_zero(experiment, monkeypatch):
+    cfg, meta, model, source = experiment
+    cfg = replace(cfg, lr=1.e-60, warmup_steps=0)
+    train._save(source, model=model.state_dict(), meta=train._data_and_meta(cfg)[1], epoch=0)
+    monkeypatch.setattr(bench, "_measure_pair", lambda *a: pytest.fail("timed a zero step"))
+    before = bench.parameter_snapshot(model)
+    with pytest.raises(ValueError, match="nonzero native update"):
+        bench.benchmark(cfg, source, chunk_size=3)
+    torch.testing.assert_close(bench.parameter_snapshot(model), before, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param(
+    "cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA"),
+)])
+def test_excess_error_never_reaches_timing_or_changes_state(experiment, monkeypatch, capsys, device):
+    cfg, meta, model, source = experiment
+    model.to(device).eval()
+    train._save(source, model=model.state_dict(), meta=meta, epoch=0)
+    contents = source.read_bytes()
+    before = bench.parameter_snapshot(model)
+    next(model.parameters()).grad = torch.ones_like(next(model.parameters()))
+    gradients = bench.gradient_snapshot(model)
+    rng = torch.get_rng_state()
+    gpu = torch.cuda.get_rng_state() if device == "cuda" else None
+    trial, seen = bench._trial, []
+
+    def perturb(*args):
+        result = trial(*args)
+        block = args[0][0].blocks[0]
+        seen.append((block.grouped, block.edge_chunk_size, next(block.parameters()).device.type))
+        if block.grouped:
+            result["h"] = result["h"] + .1
+        return result
+
+    monkeypatch.setattr(bench, "_trial", perturb)
+    monkeypatch.setattr(bench, "_measure_pair", lambda *a: pytest.fail("timed a rejected policy"))
+    with pytest.raises(RuntimeError, match="candidate failed numerical comparison"):
+        bench.benchmark(cfg, source, device=device, grouped=True, chunk_size=3)
+    assert seen == [(False, 4, device), (True, 3, device)]
+    rows = [json.loads(s) for s in capsys.readouterr().out.splitlines() if s.startswith("{")]
+    assert [x["event"] for x in rows] == ["benchmark", "parity"]
+    assert not rows[-1]["passed"] and rows[-1]["errors"]["h_max_ha"] > 5e-5
+    assert source.read_bytes() == contents and torch.equal(torch.get_rng_state(), rng)
+    if gpu is not None:
+        assert torch.equal(torch.cuda.get_rng_state(), gpu)
+    assert not model.training and not model[0].blocks[0].grouped
+    assert model[0].blocks[0].edge_chunk_size == 4
+    torch.testing.assert_close(bench.parameter_snapshot(model), before, rtol=0, atol=0)
+    torch.testing.assert_close(bench.gradient_snapshot(model), gradients, rtol=0, atol=0)
+
+
+def test_real_chunk_change_runs_three_alternating_pairs(experiment, capsys):
+    cfg, meta, model, source = experiment
+    train._save(source, model=model.state_dict(), meta=meta, epoch=0)
+    bench.benchmark(cfg, source, chunk_size=3, repeats=3)
+    rows = [json.loads(s) for s in capsys.readouterr().out.splitlines() if s.startswith("{")]
+    setup, parity, native, candidate = rows
+    assert setup["native_schedule"]["rows_per_chunk"] == 4
+    assert setup["candidate_schedule"]["rows_per_chunk"] == 3
+    assert setup["attention_rows"] == 6
+    assert parity["passed"] and parity["native_update_norm"] > 0.
+    assert len(native["seconds"]) == len(candidate["seconds"]) == 3
+
+
+def test_unsafe_fp32_requests_use_one_native_policy_for_the_whole_run(experiment, monkeypatch, capsys):
+    cfg, meta, model, source = experiment
+    monkeypatch.setattr(GroupedProduct, "forward", lambda *a: pytest.fail("ran unchecked grouped"))
+    train.run(cfg, source, grouped=True, stop_after=1)
+    original = torch.load(source, weights_only=True)
+    train.run(cfg, source, resume=True, chunk_size=3)
+    before = source.read_bytes()
+    train.run(cfg, source, evaluate=True, grouped=True, orbital_maps=True, chunk_size=3)
+    dest = source.with_name("initialized.pt")
+    train.run(cfg, dest, init_from=source, grouped=True, stop_after=1)
+    assert source.read_bytes() == before
+    rows = [json.loads(s) for s in capsys.readouterr().out.splitlines() if s.startswith("{")]
+    policies = [r["execution"] for r in rows if r["event"] == "setup"]
+    assert len(policies) == 4
+    for p in policies:
+        assert not p["grouped"] and not p["orbital_maps"] and p["chunk_size"] == 4
+        assert not p["retain_activations"] and "FP32" in p["fallback_reason"]
+    assert policies[0]["requested"]["grouped"] and policies[1]["requested"]["chunk_size"] == 3
+    assert policies[2]["requested"]["orbital_maps"]
+    assert original["execution"] == policies[0]
+    assert torch.load(source, weights_only=True)["execution"] == policies[1]
+    assert torch.load(dest, weights_only=True)["execution"] == policies[3]
+    legacy = source.with_name("v1.pt")
+    train._save(legacy, meta=legacy_meta(cfg), model=original["model"], epoch=1)
+    migrated = source.with_name("migrated.pt")
+    train.run(cfg, migrated, migrate_v1_from=legacy, grouped=True, stop_after=1)
+    assert torch.load(migrated, weights_only=True)["execution"] == policies[0]
+
+    # Raw switches are for diagnostics, even when bypassing run().
+    for options in (dict(grouped=True), dict(chunk_size=3)):
+        train.configure_execution(model, **options)
+        with pytest.raises(ValueError, match="unverified FP32"):
+            train.train_epoch(model, None, cfg, None, "cpu", 1)
+        with pytest.raises(ValueError, match="unverified FP32"):
+            train.validate(model, None, cfg, "cpu", 1)
+
+
+@pytest.mark.parametrize("loss", [0., -1., float("inf"), float("nan")])
+def test_native_loss_must_be_positive_and_finite(loss):
+    state = {"1.weight": torch.ones(1)}
+    trial = dict(gradients=state, after=state, loss=loss, h=torch.ones(1))
+    with pytest.raises(ValueError, match="positive native loss"):
+        bench._compare(state, trial, trial, "eV")
+
+
+def test_zero_gradient_cannot_time_even_with_weight_decay(monkeypatch):
+    model = torch.nn.Linear(1, 1)
+    monkeypatch.setattr(bench, "loss_components", lambda *a: (
+        model.weight, 1 + model.weight.sum() * 0, {}, {}, {}))
+    with pytest.raises(ValueError, match="nonzero gradient"):
+        bench._step(model, None, None, capture=True)
