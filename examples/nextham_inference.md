@@ -108,7 +108,7 @@ from hamgnn.models.nextham.prediction_io import write_prediction
 from hamgnn.models.nextham.scoring import score_prediction
 
 predictor = load_nextham_checkpoint(checkpoint_path, device="cpu")
-h = predictor.predict(graph, signed_moments=initial_moments)
+h = predictor.predict(graph, signed_moments=initial_moments, frame=frame)
 write_prediction(path, graph, h, frame=frame, provenance=predictor.provenance)
 report = score_prediction(path, labels, frame=frame, source=predictor.provenance,
                           occupied=51, kpoints=[[0., 0., 0.]])
@@ -154,16 +154,103 @@ report = score_prediction(path, labels, frame=frame, source=predictor.provenance
   inference process per device. PyTorch precision settings are restored on
   exit but can affect concurrent threads during the call.
 
+## Choose the evidence level
+
+The small demo above exercises the **unverified** path. It checks embedded
+tags, graph consistency and the physical layout. A locator or a digest
+carried by the input itself cannot establish which magnetic state was
+authorized. Pre-R1 predictions without evidence remain unverified. Use
+trusted object archives even when digests are pinned. The checks bind files
+to an independent registration and do not make unpickling arbitrary files safe.
+
+For **pinned** operation keep a public frame request and a private JSONL
+input map separate. Give both programs the same independently obtained
+`--input-map-sha256` and `--input-map`. Use `--frame` or `--manifest` with
+only the public fields and omit direct path flags. The caller supplies
+the map pin from a trusted registration outside the incoming files. Do not
+create it afresh from a prediction request. The original bytes, including
+line endings, are significant. Duplicate JSON keys are invalid.
+
+Each map row has a unique `frame_id` and binds the following fields.
+
+| Field | Registration |
+| --- | --- |
+| `dataset_id`, `frame_id`, `frame_sha256` | Data version and frame ID, plus `record_digest(frame_fields(frame))` from `hamgnn.models.nextham.records` |
+| `graph`, `moments`, `graph_sha256`, `moments_sha256` | Trusted graph NPZ and numeric initial-moment NPY locators relative to the map and their exact byte digests |
+| `labels`, `labels_sha256` | Optional pair for later scoring. Prediction opens neither the label file nor its contents |
+| `atom_order_sha256`, `h0_sg_sha256`, `signed_moments_sha256` | Outputs of `input_fingerprints(graph, signed_moments)` on the registered source |
+| `external` | Optional list of externally reconstructed predictions with model, seed and checkpoint IDs and `h_sha256 = physical_h_digest(h, unit)` |
+| `grant_sha256` | Only for the approved A14 profile. Must equal the separately pinned original roster digest |
+
+Use the two digest helpers in `hamgnn.models.nextham.input_evidence` during
+registration on known-good sources. Register stable, unique int64 `atom_ids`
+in both graphs. A source-order hash covers the IDs, atomic numbers, positions
+and slots. A separate fingerprint covers the independent inputs, topology
+and energy unit. The signed vector is bound to atom IDs in sorted ID order.
+A consistent permutation needs its corresponding registered graph order and
+file digests. Moving just the graph or flipping a magnetic state fails the
+assignment check. The verified loader hashes both input files before decoding
+the same in-memory bytes. Scoring reads the pinned labels separately.
+Predictions carry only digests of this evidence. Keep the private mapping,
+original approvals and upstream provenance for audit.
+
+```python
+from hamgnn.models.nextham.input_evidence import load_input_map
+
+files = load_input_map(map_path, map_sha256=trusted_map_hash,
+                       frames=[frame])[frame["frame_id"]]
+packet = files.load_inputs(frame)
+h = predictor.predict(packet.graph, signed_moments=packet.moments,
+                      frame=frame, inputs=packet)
+write_prediction(path, packet.graph, h, frame=frame,
+                 provenance=predictor.provenance, inputs=packet)
+# In the independent score process, reload files from the same pinned map.
+report = score_prediction(path, files.load_labels(frame), frame=frame, occupied=51)
+```
+
+For external physical predictions pass `inputs=packet` to
+`import_physical_h` as well. The importer checks the registered source and
+tensor digest. An external compact cache can contain only one orientation
+per image. Expand the verified active slots, create the transpose for each
+missing reverse (j,i,−R) and prove the complete directed row order and
+inverse indices before import. Never double a zero-image onsite block.
+The verified path cannot infer a missing orientation from the shape alone.
+
+### A14 development preflight
+
+Preserve the original anonymous release bytes. Use `--a14-manifest` with
+the separately trusted `--a14-sha256` and `--data-version`, a pinned
+private map and repeatable `--frame-id` selectors. Do not add fields to
+the anonymous rows. The loader verifies the complete 40-frame, eight-parent
+roster before opening the map, including unselected rows. It requires
+`approved_development`, historical role `development`, split `regression`,
+seen exposure and seen label exposure, structural eligibility and no
+independent eligibility. Prediction requires `eligible_inference`. Matrix
+scoring requires `eligible_matrix`, and spectra additionally require
+`eligible_spectrum`. Only the internal projection maps `data_version` to
+`dataset_id`. Adding a dataset ID to a release cannot authorize it.
+
+The Python entry points are `a14.preflight_a14` for the public check and
+`input_evidence.load_a14_inputs` for the checked join. The latter returns
+(frame, files) pairs in the requested order. Give it the same pins and
+`operation="inference"`, `"matrix"` or `"spectrum"`. Approval for one
+operation does not imply another. The synthetic regression in
+`tests/test_nextham_inference_a14.py` requires no private data.
+
 ## Identity, physical blocks and safe retry
 
-A frame uses the fields shown in the demo. Add a stable anonymous `dataset_id`
-to the public `nhg-frame-v1` fields before joining private locators. Give each
+A general request uses the public fields in the demo, including a stable
+anonymous `dataset_id`. A14 has its own admission path above. Give each
 frame one unique ID per data version. Identifiers start with an ASCII letter
 or digit and otherwise contain only letters, digits, underscores, dots, plus
 or minus signs. This development workflow rejects the sealed `test` split.
 The CLI accepts one version per invocation. Predictions retain model, seed and
 checkpoint identity. The example predictor uses model depth, the configured
-seed and a SHA-256 of the actual checkpoint bytes.
+seed and a SHA-256 of the actual checkpoint bytes. Embedded frame and
+exposure tags must agree before inference, publication and scoring.
+For matched runs use an explicit `seed_id` such as `B1`. Numeric
+`initialization_seed` and `order_seed` values are separate metadata.
+The v2 trainer's numeric seed identifier alone cannot define a paired run.
 
 A `nhg-prediction-v1` record consists of `<frame_id>.json` and a sibling NPZ.
 The NPZ contains the geometry fields, boolean `mask[N+E,d²]`, optional stable
@@ -213,6 +300,11 @@ minus R2 MAE per group and channel. The same join is available as
 Supply the independent label graph with the same registered geometry and
 `Hon[N,2,d²]`, `Hoff[E,2,d²]` in its own `reference_unit`, up then down.
 The scorer selects the prediction by frame ID and checks the full identity.
+Both operands require zero padding. Before projection the importer and
+scorer enforce an absolute 3e-6 eV bound on H minus its reverse transpose,
+including onsite blocks, with no relative slack. Both operands are averaged
+with their reverse transpose in FP64. The score reports maximum defects
+in eV under `pre_projection_max_abs_ev` for each operand and region.
 Use repeated `--predictions` directories for more models or seeds. Each directory
 represents one source. The default requires stable atom order. To permit atom
 permutations provide the same unique `atom_ids` on both sides. A position change
@@ -270,6 +362,57 @@ in eV and physical `S` [D,D], float64 at Γ and complex128 elsewhere, phase
 exp(+2πi k·R). The basis fingerprint uses atomic numbers and masks in label
 order. Enumerate atoms first, then ascending active OpenMX slots. No full
 spectral arrays are written by default.
+
+### Freeze the score independently of the incoming pair
+
+The shared v1 tolerance is exactly 1e-8 eV. A different
+`--degeneracy-tol` is valid for local scoring only. Export rejects it before
+publishing any pair. At the binary boundary every matrix must be finite
+and have maximum absolute Hermiticity defect ≤ 1e-10 with no relative slack.
+
+Every scored sidecar includes the dataset, exposure, positive spectral
+eligibility, degeneracy tolerance and the prediction and label digests
+from its score. The prediction digest binds its metadata and NPZ, including
+the source evidence on a pinned run. The label digest includes ordered
+geometry, orbitals, physical H and physical S before the first export.
+The SHA-256 of the entire header except `record_sha256`, including
+`npz_sha256`, uses UTF-8 JSON with sorted keys, compact separators,
+ASCII escaping and no nonfinite values. Both digests appear on the matching
+spectrum point in `frames.jsonl`. The low-level synthetic writer can still
+produce the legacy format when neither operand digest is available.
+
+Freeze the exact `frames.jsonl` bytes outside the transfer directory.
+Select the expected record digest independently using
+`score_receipt.select_record_sha256` with the trusted receipt pin, frame,
+source, k, filling, basis and both operand digests. The selector rejects
+missing and ambiguous matches. Never take an expected digest from the
+arriving sidecar. Verification against the receipt identifies a specific
+export. The separate score field `input_status` describes whether the
+upstream input map was pinned.
+
+The following self-contained producer creates an analytic nonorthogonal
+example, complex ±k pairs with a periodic self image, and filling ties.
+Keep the printed receipt digest with the independently held producer
+intents. Only transfer the `incoming` directory as pair data.
+
+```bash
+python -m examples.nextham_kpair_fixture --output-dir demo-pairs
+```
+
+On a checkout containing the compatible C reader, supply the producer's
+receipt pin through `RECEIPT_SHA256`. The B branch has no reader dependency.
+
+```bash
+python -m examples.nextham_spectral_diagnostics \
+    --kpair demo-pairs/incoming/analytic/k0000.json \
+    --score-receipt demo-pairs/frozen/frames.jsonl \
+    --receipt-sha256 "$RECEIPT_SHA256" \
+    --intent demo-pairs/frozen/analytic-0.json
+```
+
+The direct C option `--expected-record-sha256` instead accepts the single
+independently selected digest. The legacy two-orbital pair lacks the
+extension and can only run as unverified input.
 
 ```bash
 python -m pytest -q tests/test_nextham_inference*.py tests/test_nextham_scoring*.py
