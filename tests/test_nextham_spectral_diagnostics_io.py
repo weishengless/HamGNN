@@ -40,6 +40,7 @@ def test_kpair_analytic_cli_round_trip(tmp_path):
     report = json.loads(path.read_text())
     assert report["input"] == json.loads(marker.read_text())
     assert report["verification"] == dict(verified=False, status="legacy_unverified")
+    assert report["score_comparison"]["status"] == "not_checked"
     results = report["diagnostics"]
     assert results["predicted_levels_ev"] == pytest.approx([-2, -1, 1, 2])
     row = results["rows"]["D0"]
@@ -178,6 +179,7 @@ def test_verified_status_and_legacy_downgrade(tmp_path):
         result = json.loads(output.read_text())
         assert result["input"] == {k: v for k, v in meta.items() if k != "note"}
         assert result["verification"] == dict(status=expected, verified=bool(args))
+        assert result["score_comparison"]["status"] == "not_checked"
         row = result["diagnostics"]["rows"]["D0"]
         assert row["gap_ev"] == row["margin_ev"] == 2.
         assert row["spin_up"] == 1 and row["leakage"]["states"] == 0.

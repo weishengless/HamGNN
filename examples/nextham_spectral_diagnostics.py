@@ -45,7 +45,9 @@ def synthetic_case(name):
 
 
 def main(argv=None):
-    from hamgnn.models.nextham.spectral_diagnostics import diagnose, load_kpair, load_scored_kpair
+    from hamgnn.models.nextham.spectral_diagnostics import (
+        diagnose, diagnose_kpair, load_kpair, load_scored_kpair,
+    )
 
     parser = argparse.ArgumentParser(description=__doc__)
     inputs = parser.add_mutually_exclusive_group()
@@ -69,6 +71,7 @@ def main(argv=None):
         verification = dict(verified=False, status="synthetic")
         target, prediction, overlap, n = synthetic_case(args.case)
         identity = {"panel": "synthetic", "case": args.case}
+        report = diagnose(target, prediction, torch.as_tensor(overlap, device=args.device), occupied=n)
     else:
         if args.score_receipt is None:
             pair = load_kpair(args.kpair, expected_record_sha256=args.expected_record_sha256)
@@ -76,18 +79,19 @@ def main(argv=None):
             pair = load_scored_kpair(args.kpair, receipt=args.score_receipt,
                                      receipt_sha256=args.receipt_sha256, intent=args.intent)
         identity = pair.identity
-        target, prediction, overlap = pair[1:]
         verification = dict(verified=pair.verified, status=pair.verification)
-        n = identity["occupied"]
-    matrices = [torch.as_tensor(x, device=args.device) for x in (target, prediction, overlap)]
-    report = diagnose(*matrices, occupied=n)
-    result = json.dumps({"input": identity, "verification": verification, "diagnostics": report},
+        report = diagnose_kpair(pair, device=args.device)
+    comparison = report.pop("score_comparison")
+    result = json.dumps({"input": identity, "verification": verification,
+                         "score_comparison": comparison, "diagnostics": report},
                         indent=2, allow_nan=False)
     if args.output:
         with args.output.open("x", encoding="utf-8") as stream:
             print(result, file=stream)
     else:
         print(result)
+    if comparison["status"] == "mismatch":
+        raise SystemExit("frozen score mismatch: " + ", ".join(comparison["mismatches"]))
 
 
 if __name__ == "__main__":

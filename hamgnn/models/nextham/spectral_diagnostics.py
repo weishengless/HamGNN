@@ -11,10 +11,13 @@ import math
 import numpy as np
 import torch
 
-from .spectral_diagnostics_io import HERMITIAN_ATOL, load_kpair, load_scored_kpair
-from .spectral_diagnostics_metrics import Levels, TIE_EV, event_report, expand, overlap_ranks, rank_windows
+from .spectral_diagnostics_comparison import compare_score
+from .spectral_diagnostics_io import HERMITIAN_ATOL, KPair, load_kpair, load_scored_kpair
+from .spectral_diagnostics_metrics import (
+    Levels, TIE_EV, event_report, expand, overlap_ranks, rank_windows,
+)
 
-__all__ = ["SpectralReference", "diagnose", "load_kpair", "load_scored_kpair"]
+__all__ = ["SpectralReference", "diagnose", "diagnose_kpair", "load_kpair", "load_scored_kpair"]
 
 _NUM = 1.e-10
 _EV = 1.e-7
@@ -508,6 +511,10 @@ class SpectralReference:
         [2,D,D] terms of H_pred - H_ref. A failed numerical check raises with
         the measured defect. A filling ambiguity is a reported outcome.
         """
+        return self._diagnose(H_pred, error_parts, None)
+
+    @torch.no_grad()
+    def _diagnose(self, H_pred, error_parts, score_point):
         checks = _Checks(self.checks)
         pred = checks.matrix("H_pred", H_pred, self.h.shape).to(self.S.device)
         delta = pred - self.h
@@ -545,7 +552,9 @@ class SpectralReference:
         # Projected inversion and actual occupied Q mass are different events.
         events = event_report(None if edges is None else edges["separation_ev"],
                               None if row["leakage"] is None else row["leakage"]["states"])
-        return dict(events=events, dimension=self.dim, occupied=self.ref.n, unit="eV",
+        comparison = compare_score(self.ref, direct, score_point)
+        return dict(events=events, score_comparison=comparison,
+                    dimension=self.dim, occupied=self.ref.n, unit="eV",
                     rms_ev=float(delta.abs().square().mean().sqrt()),
                     reference_levels_ev=self.ref.joint[window].tolist(),
                     predicted_levels_ev=direct.joint[window].tolist(),
@@ -563,3 +572,18 @@ def diagnose(H_ref, H_pred, S, *, occupied, window=None, frontier=None,
     ref = SpectralReference(H_ref, S, occupied=occupied, window=window,
                             frontier=frontier, orbital_groups=orbital_groups)
     return ref.diagnose(H_pred, error_parts=error_parts)
+
+
+def diagnose_kpair(pair, *, device=None, window=None, frontier=None,
+                   orbital_groups=None, error_parts=None):
+    """Diagnose a loaded pair and compare its independently selected score, if present.
+
+    Inspect score_comparison.status separately from pair.verified. A mismatch
+    returns the failing measurements, never a numerical pass or a correction.
+    """
+    if not isinstance(pair, KPair):
+        raise TypeError("expected a loaded KPair")
+    s = torch.as_tensor(pair.overlap, device=device)
+    ref = SpectralReference(pair.target, s, occupied=pair.metadata["occupied"],
+                            window=window, frontier=frontier, orbital_groups=orbital_groups)
+    return ref._diagnose(pair.prediction, error_parts, pair.score_point if pair.verified else None)

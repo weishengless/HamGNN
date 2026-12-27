@@ -104,18 +104,21 @@ class Levels:
         self.joint = e = energies.ravel()[self.order]
         self.gap = float(e[n] - e[n - 1])
         self.ambiguous = self.gap <= TIE_EV
-        lo, hi = expand(e, n - 1, n)
-        before = self.up_to(lo)
-        through = self.up_to(hi)
-        lower, upper = max(before, through - (hi - n)), min(through, before + n - lo)
-        self.bounds = [lower, upper]
-        self.up = lower if lower == upper else None
-        self.counts = (lower, n - lower) if self.up is not None else None
+        self.bounds = self.up_range(TIE_EV)
+        self.up = self.bounds[0] if self.bounds[0] == self.bounds[1] else None
+        self.counts = (self.up, n - self.up) if self.up is not None else None
         self.starts = np.r_[0, 1 + np.flatnonzero(np.diff(e) > TIE_EV)]
         self.stops = np.r_[self.starts[1:], len(e)]
 
     def up_to(self, n):
         return int(np.count_nonzero(self.order[:n] < self.dim))
+
+    def up_range(self, tolerance):
+        """Count the mandatory states and fill the rest from the entire tied cluster."""
+        n = self.n
+        lo, hi = expand(self.joint, n - 1, n, tolerance)
+        before, through = self.up_to(lo), self.up_to(hi)
+        return [max(before, through - (hi - n)), min(through, before + n - lo)]
 
     def margin(self, counts):
         if counts is None:

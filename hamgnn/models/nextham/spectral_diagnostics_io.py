@@ -1,13 +1,14 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Intake for physical nhg-kpair-v1 snapshots and independently frozen B scores."""
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 import hashlib
 import json
 import math
 from pathlib import Path
 import re
 import zipfile
+from typing import Optional
 
 import numpy as np
 
@@ -23,6 +24,46 @@ _OPERANDS = ("occupied", "basis_id", "prediction_sha256", "label_sha256", "degen
 _LAYOUT = dict(schema="nhg-kpair-v1", unit="eV", phase="+2pi", spin_order=["up", "down"])
 
 
+@dataclass(frozen=True)
+class ScorePoint:
+    """Numerical evidence from the selected frozen score, independent of the sidecar."""
+
+    reference_gap_ev: float
+    prediction_gap_ev: float
+    reference_up: tuple
+    prediction_up: tuple
+    margin_ev: Optional[float]
+
+    @classmethod
+    def from_point(cls, point, occupied):
+        names = {field.name for field in fields(cls)}
+        present = names.intersection(point)
+        if not present:
+            return None  # Older point with identity and digests only.
+        if present != names:
+            raise ValueError("partial numerical score evidence")
+
+        def energy(name):
+            value = point[name]
+            if not _finite_real(value):
+                raise ValueError(f"expected a finite real score field {name}")
+            if name != "margin_ev" and value < 0:
+                raise ValueError(f"negative joint spacing {name}")
+            return float(value)
+
+        def counts(name):
+            pair = point[name]
+            if (not isinstance(pair, list) or len(pair) != 2
+                    or any(type(x) is not int for x in pair)
+                    or not 0 <= pair[0] <= pair[1] <= occupied):
+                raise ValueError(f"invalid score count range {name}")
+            return tuple(pair)
+
+        return cls(energy("reference_gap_ev"), energy("prediction_gap_ev"),
+                   counts("reference_up"), counts("prediction_up"),
+                   None if point["margin_ev"] is None else energy("margin_ev"))
+
+
 @dataclass(frozen=True, eq=False)
 class KPair(Sequence):
     """Unpack as before. Verification is an intake result, never a sidecar field."""
@@ -32,6 +73,7 @@ class KPair(Sequence):
     prediction: np.ndarray
     overlap: np.ndarray
     verification: str
+    score_point: Optional[ScorePoint] = None
 
     @property
     def verified(self):
@@ -76,9 +118,15 @@ def _digest(value, name):
     return value
 
 
+def _finite_real(x):
+    try:
+        return type(x) in (float, int) and math.isfinite(x)
+    except OverflowError:
+        return False
+
+
 def _point(k):
-    if (not isinstance(k, list) or len(k) != 3
-            or not all(type(x) in (float, int) and math.isfinite(x) for x in k)):
+    if not isinstance(k, list) or len(k) != 3 or not all(_finite_real(x) for x in k):
         raise ValueError("expected three real finite fractional coordinates")
     return k
 
@@ -167,7 +215,7 @@ def _arrays(path, meta):
     return target, prediction, overlap
 
 
-def _read(path, expected, binding=None):
+def _read(path, expected, binding=None, score_point=None):
     path = Path(path)
     if path.suffix != ".json":
         raise ValueError("pass a published .json file")
@@ -177,7 +225,13 @@ def _read(path, expected, binding=None):
         for key, value in binding.items():
             if meta[key] != value:
                 raise ValueError(f"score receipt mismatch for {key}")
-    return KPair(meta, *_arrays(path, meta), status)
+    arrays = _arrays(path, meta)
+    if score_point is not None:
+        dim = len(arrays[2])
+        for first, last in (score_point.reference_up, score_point.prediction_up):
+            if last > dim or meta["occupied"] - first > dim:
+                raise ValueError("score count range exceeds the spin dimension")
+    return KPair(meta, *arrays, status, score_point)
 
 
 def load_kpair(path, *, expected_record_sha256=None):
@@ -232,7 +286,8 @@ def _select_score(receipt, receipt_sha256, intent):
     if any(binding[k] != intent[k] for k in (*_IDENTITY, *_OPERANDS)):
         raise ValueError("score operands disagree with the intended sample")
     binding["npz_sha256"] = _digest(match.get("npz_sha256"), "npz_sha256")
-    return _digest(match.get("record_sha256"), "record_sha256"), binding
+    point = ScorePoint.from_point(match, binding["occupied"])
+    return _digest(match.get("record_sha256"), "record_sha256"), binding, point
 
 
 def load_scored_kpair(path, *, receipt, receipt_sha256, intent):
@@ -248,5 +303,5 @@ def load_scored_kpair(path, *, receipt, receipt_sha256, intent):
         intent = _json(Path(intent).read_text(encoding="utf-8"))
     if any(k in intent for k in ("record_sha256", "npz_sha256")):
         raise ValueError("select by independent sample identity, not by pair digests")
-    expected, binding = _select_score(receipt, receipt_sha256, intent)
-    return _read(path, expected, binding)
+    expected, binding, point = _select_score(receipt, receipt_sha256, intent)
+    return _read(path, expected, binding, point)

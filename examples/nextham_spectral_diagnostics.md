@@ -77,7 +77,7 @@ the score do not select the payload.
 ```python
 import os
 from hamgnn.models.nextham.spectral_diagnostics import (
-    SpectralReference, diagnose, load_kpair, load_scored_kpair,
+    SpectralReference, diagnose_kpair, load_kpair, load_scored_kpair,
 )
 
 if "EXPECTED_RECORD_SHA256" in os.environ:
@@ -87,10 +87,15 @@ else:
                              receipt_sha256=os.environ["SCORES_SHA256"], intent="frozen/intent.json")
 assert pair.verified
 meta, target, predicted, overlap = pair
-result = diagnose(target, predicted, overlap, occupied=meta["occupied"])
+result = diagnose_kpair(pair)
+comparison = result["score_comparison"]
+if comparison["status"] == "mismatch":
+    raise ValueError(comparison["mismatches"])
+print(comparison["status"], comparison["affected_decisions"])
 print(result["rows"]["D0"]["leakage"])
 print(result["events"])
-# For several predictions at exactly the same k point, cache the reference.
+# Array-only diagnostics can reuse a reference at exactly the same k point.
+# Unpacking the arrays alone discards the score evidence.
 ref = SpectralReference(target, overlap, occupied=meta["occupied"])
 report = ref.diagnose(predicted)
 ```
@@ -125,6 +130,55 @@ matrix must be finite and have max |X−X†| ≤ 10⁻¹⁰ with zero relative
 slack. Changing only N from 2 to 1 in the identity-overlap example can
 change g from 2 to 1 eV. A legacy file cannot establish the intended N.
 A verified read rejects legacy and stripped records.
+
+### Compare the independent numerical score
+
+`pair.verified` describes the record and payload only. `load_scored_kpair`
+preserves the five numerical fields of the independently matched point in
+`pair.score_point`. No new sidecar fields are needed. Pass the **pair** to
+`diagnose_kpair`. The Python result and the CLI JSON both expose
+`score_comparison` separately from byte verification. When a CLI comparison
+fails, the command first emits the report and then exits with a nonzero
+status. For a Python caller, treat `mismatch` as a failed comparison.
+
+| Numerical status | Meaning |
+|---|---|
+| `not_checked` | No independent numerical evidence. Applies to array-only, legacy, digest-only and older receipts without these fields. |
+| `agree` | Both spacings, count intervals, projector decisions, margin availability and every defined margin agree. |
+| `boundary_uncertain` | A decision can switch in the local bracket. No unexplained discrepancy was found. |
+| `mismatch` | At least one scalar exceeds its budget or a decision is incompatible. This takes priority over sensitivity elsewhere. |
+
+The required group is `reference_gap_ev`, `prediction_gap_ev`,
+`reference_up`, `prediction_up` and nullable `margin_ev`. Reject partial
+groups, malformed ranges and non-finite values. Both signs of zero in
+a k query select the same numerical coordinate. Its frozen representation
+and digest remain unchanged. A different k, including a very close
+neighbor, cannot match. Read `producer`, `consumer`, `checks` and
+`mismatches` for the operands, absolute errors and reasons.
+
+The raw rule connects consecutive joint spacings ≤ τ = 10⁻⁸ eV. For the
+synthetic comparison, vary τ by ±10⁻¹² eV for **reporting only**. Inspect
+the reference and prediction separately. The `links` span the entire
+cluster that can touch the filling at the upper tolerance, and always
+include the N/N+1 spacing. Distances are spacing minus τ in eV. The
+`lower`, `raw`, `upper` and intermediate `transitions` records show which
+count intervals and projector decisions are jointly attainable. A
+same-spin tie can change projector uniqueness alone. A further link in
+a chain can change counts while the central spacing stays tied. A
+remote tie cannot excuse a local discrepancy.
+
+Flag affected decisions even when B and C round the same way. Whether a
+margin exists follows only the reference count interval. If the producer
+has a justified singleton and the consumer's raw count is ambiguous,
+independently evaluate the predicted margin at that admissible reference
+count and record it as `compared_to_ev`. Keep the raw null value. Compare
+both gaps and all available margins with an absolute 10⁻¹² eV budget
+and zero relative slack. This fixed budget covers rounding in small
+eV-scale double-precision examples. It is independent of the observed
+difference and of the internal solver checks. A legitimate null margin
+remains unavailable for the scalar test. `counts` separates definite
+checks, uncertain decisions and unavailable scalars. With no score,
+`not_checked` counts the untested point instead.
 
 ## Physical arrays and legacy fixture
 
@@ -262,6 +316,23 @@ s ≤ 10⁻³ has a predicted Rayleigh energy below the Nth diagonal H/S
 quotient. The label-dependent narrow test flags b8−a8 ≤ 0. These are
 synthetic failure cases. None establishes generalization.
 
+The raw booleans retain the historical inequalities exactly. Inspect
+`risk_boundary` for the signed distance b−a in eV and `leakage_boundary`
+for leakage minus 0.5 in states. A distance within ±10⁻¹² eV or ±10⁻¹⁰
+states, respectively, is `boundary_uncertain`. The first band allows for
+roundoff when subtracting two projected eV-scale extrema. The second
+allows for accumulation of probability sums over the occupied space,
+well inside the 10⁻⁸ identity check. These reporting bands are specific
+to the synthetic controls. They do not move the event thresholds.
+
+The controls CLI reports the original nine, extended eleven and a separate
+boundary cohort. Each summary retains `definite_counts` for each alarm
+alongside counts of uncertain and unavailable labels, separately for each
+event. The raw tables include borderline signs for replay. Neither table
+treats missing leakage as zero. At an analytic separation of zero and
+leakage of half a state, rotating the basis can flip either raw boolean
+while leaving both decisions uncertain.
+
 ### Conditioning and numerical acceptance
 
 In the eigenbasis of S = V diag(s) V†, let F be V†ΔH V divided entrywise
@@ -298,6 +369,18 @@ All directions of S remain present. The `c` suffix repeats a mask on X−cI
 or F−cI and restores cI globally. Here c is the joint mean diagonal of X on
 the tie-expanded **reference** window. This checks sensitivity to the
 energy zero. It is unrelated to any geometric reference coefficient.
+
+For complete predictions, project the original H_pred directly into
+the reference basis U and the full Löwdin basis W = V diag(s⁻¹ᐟ²).
+Solving from a sum of the reference and a nearly opposite error can
+destroy relative accuracy in a small spin block. Independently verify
+the additive identities against Λ + X and W†H_ref W + F in eV with
+10⁻⁷ eV absolute slack. D5 retains direct predicted entries where the
+mask keeps the error and shifted reference entries elsewhere. The
+unshifted physical pencils are checked again after back-transformation.
+Their worst residual and orthogonality defects are reported separately
+in `checks.original_pencil_residual` and
+`checks.original_pencil_S_orthogonality`.
 
 The solver checks native finiteness, Hermiticity (max absolute defect
 10⁻¹⁰), positive definiteness, and all eigenpair residuals. The residual
