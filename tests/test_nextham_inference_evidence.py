@@ -202,3 +202,68 @@ def test_map_join_cli_rejects_unsigned_or_conflicting_inputs(tmp_path, monkeypat
     with pytest.raises(ValueError, match="locator"):
         nextham_predict.main()
     assert not (tmp_path / "out").exists()
+
+
+def test_input_proof_cannot_be_reused_with_other_ordered_ids(tmp_path):
+    """Even a self-consistent file must match the atoms in the pinned input evidence."""
+    from hamgnn.models.nextham.records import array_digest
+
+    row, h = inputs(tmp_path)
+    packet = registered(tmp_path, row).load_inputs(FRAME)
+    path = tmp_path / "swapped.json"
+    store(path, packet.graph, h, inputs=packet)
+    binary = path.with_suffix(".npz")
+    with np.load(binary, allow_pickle=False) as data:
+        arrays = dict(data)
+    arrays["atom_ids"] = arrays["atom_ids"][::-1].copy()
+    np.savez(binary, **arrays)
+    meta = json.loads(path.read_text())
+    meta["npz_sha256"] = sha(binary)
+    meta["geometry_sha256"] = array_digest({k: v for k, v in arrays.items() if k not in ("H", "mask")})
+    meta["record_sha256"] = record_digest(meta)
+    path.write_text(json.dumps(meta))
+    with pytest.raises(ValueError, match="atom order"):
+        read_prediction(path, frame=FRAME)
+
+
+def test_input_map_with_unmatched_moment_annotation(tmp_path):
+    row, _ = inputs(tmp_path)
+    g = geometry()
+    g.atom_ids = torch.tensor([31, 73])
+    g.signed_moments_sha256 = "0" * 64
+    np.savez(tmp_path / "g.npz", graph={0: g})
+    row["graph_sha256"] = sha(tmp_path / "g.npz")
+    with pytest.raises(ValueError, match="signed_moments"):
+        registered(tmp_path, row).load_inputs(FRAME)
+
+
+def test_inference_and_matrix_approvals_are_not_interchangeable(tmp_path):
+    from hamgnn.models.nextham.input_evidence import load_a14_inputs
+    from test_nextham_inference_a14 import authorize, roster
+
+    manifest, private = tmp_path / "release", tmp_path / "inputs"
+    pin = save_rows(manifest, roster())
+    frame = authorize(manifest, pin)["f0"]
+    row, h = inputs(tmp_path, frame=frame)
+    args = dict(manifest_sha256=pin, data_version="mock-v2", frame_ids=["f0"], input_map=private,
+                map_sha256=save_rows(private, [dict(row, grant_sha256=pin)]))
+    (_, predict), = load_a14_inputs(manifest, operation="inference", **args)
+    (_, matrix), = load_a14_inputs(manifest, operation="matrix", **args)
+    with pytest.raises(ValueError, match="labels"):
+        predict.load_labels(frame)
+    with pytest.raises(ValueError, match="inference"):
+        matrix.load_inputs(frame)
+    packet = predict.load_inputs(frame)
+    path = tmp_path / "p.json"
+    store(path, packet.graph, h, frame=frame, inputs=packet)
+    with pytest.raises(ValueError, match="matrix-only"):
+        score_prediction(path, matrix.load_labels(frame), frame=frame, occupied=51)
+
+
+def test_graph_and_label_eligibility_do_not_imply_each_other(tmp_path):
+    row, _ = inputs(tmp_path)
+    files = registered(tmp_path, row)
+    (tmp_path / "l.npz").write_bytes(b"offline labels")
+    assert files.load_inputs(FRAME).graph.atom_ids.tolist() == [31, 73]
+    with pytest.raises(ValueError, match="SHA-256"):
+        files.load_labels(FRAME)

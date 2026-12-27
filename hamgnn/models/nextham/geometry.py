@@ -50,6 +50,13 @@ def geometry_only(graph):
     return data
 
 
+def atom_ids(graph):
+    ids = _tensor(graph, "atom_ids").detach().cpu()
+    if ids.dtype != torch.long or ids.shape != graph.z.shape or len(ids.unique()) != len(ids):
+        raise ValueError("expected one unique int64 atom_ids entry per site")
+    return ids
+
+
 def validated_geometry(graph):
     """Validate the full directed topology for physical H or independent labels."""
     data = geometry_only(graph)

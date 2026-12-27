@@ -16,7 +16,7 @@ import torch
 
 from ..overlap_reference import _check_unit, _graph_unit, _tensor, _working_unit
 from .a14 import preflight_a14
-from .geometry import FIELDS, validated_geometry
+from .geometry import FIELDS, atom_ids, validated_geometry
 from .records import (array_digest, check_graph_identity, checked_sha256, frame_fields, identifier,
                       pinned_bytes, record_digest, source_fields, strict_json)
 
@@ -29,28 +29,26 @@ def _array(x):
     return x.detach().cpu().numpy() if torch.is_tensor(x) else np.asarray(x)
 
 
-def _atom_ids(graph):
-    ids = _tensor(graph, "atom_ids").detach().cpu()
-    if ids.dtype != torch.long or ids.shape != graph.z.shape or len(ids.unique()) != len(ids):
-        raise ValueError("verified input requires one unique int64 atom ID per site")
-    return ids
+def atom_order_digest(graph):
+    """Bind the stored atom sequence to its registered geometry and active slots."""
+    return array_digest(dict(atom_ids=atom_ids(graph), z=_array(graph.z), pos=_array(graph.pos),
+                             slots=_array(graph.reference_orbitals)))
 
 
 def input_fingerprints(graph, signed_moments):
     """Compute the three expected fields on independently registered inputs."""
     unit = _working_unit(graph)
     geometry = validated_geometry(graph)
-    ids = _atom_ids(graph)
+    ids = atom_ids(graph)
     moments = _array(signed_moments)
     if (moments.shape != (len(ids),) or moments.dtype.kind not in "fiu"
             or not np.isfinite(moments).all() or not np.isfinite(moments.astype(np.float32)).all()):
         raise ValueError("expected one finite signed moment per atom")
     order = ids.argsort().numpy()
-    sites = dict(atom_ids=ids, z=geometry.z, pos=geometry.pos, slots=geometry.reference_orbitals)
     reference = {k: _array(_tensor(graph, k)) for k in ("Hon0", "Hoff0", "Sgon", "Sgoff")}
     reference.update({k: geometry[k] for k in (*FIELDS, "cell") if k in geometry})
     reference["unit"] = np.frombuffer(unit.encode("ascii"), dtype=np.uint8)
-    return dict(atom_order_sha256=array_digest(sites),
+    return dict(atom_order_sha256=atom_order_digest(graph),
                 h0_sg_sha256=array_digest(reference),
                 signed_moments_sha256=array_digest(dict(atom_ids=ids.numpy()[order],
                                                          signed=moments.astype(np.float64)[order])))
@@ -104,7 +102,7 @@ class CheckedInputs:
         validate_evidence(proof, frame)
         actual = input_fingerprints(graph, self.moments if moments is None else moments)
         for name, digest in actual.items():
-            if digest != proof[name]:
+            if digest != proof[name] or getattr(graph, name, digest) != digest:
                 raise ValueError(f"{name} mismatch")
         return proof
 
@@ -132,6 +130,7 @@ class CheckedLabels:
 
     def verify(self, frame, spectral):
         check_graph_identity(self.graph, frame)
+        validate_evidence(dict(self.pins), frame)
         if spectral and self.operation == "matrix":
             raise ValueError("A14 matrix-only grant does not authorize spectra")
         if self.fingerprint != _label_fingerprint(self.graph):
@@ -173,7 +172,7 @@ class InputFiles:
         validate_evidence(dict(self.pins), frame)
         graph = _checked_graph(pinned_bytes(self.labels, self.pins["labels_sha256"]))
         check_graph_identity(graph, frame)
-        _atom_ids(graph)
+        atom_ids(graph)
         return CheckedLabels(graph, self.pins, _label_fingerprint(graph), self.operation, self.external)
 
 

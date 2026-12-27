@@ -14,8 +14,8 @@ import torch
 from torch_geometric.data import Data
 
 from ..overlap_reference import _EV, _HERMITIAN_ATOL_EV, _check_unit, _graph_unit
-from .geometry import FIELDS, masks, validated_geometry
-from .input_evidence import CheckedInputs, physical_h_digest, validate_evidence
+from .geometry import FIELDS, atom_ids, masks, validated_geometry
+from .input_evidence import CheckedInputs, atom_order_digest, physical_h_digest, validate_evidence
 from .records import (array_digest, canonical_bytes, check_graph_identity, frame_fields,
                       record_digest, source_fields, strict_json)
 from .score_receipt import KPAIR_TOL, kpair_fields
@@ -87,12 +87,8 @@ def basis_id(data):
 
 def physical_geometry(graph):
     data = validated_geometry(graph)
-    ids = getattr(graph, "atom_ids", None)
-    if ids is not None:
-        if (not torch.is_tensor(ids) or ids.dtype != torch.long or ids.shape != data.z.shape
-                or len(ids.unique()) != len(ids)):
-            raise ValueError("expected unique int64 atom_ids in atom order")
-        data.atom_ids = ids.detach().cpu()
+    if getattr(graph, "atom_ids", None) is not None:
+        data.atom_ids = atom_ids(graph)
     return data
 
 
@@ -245,6 +241,8 @@ def read_prediction(path, *, frame=None, source=None):
     arrays = _arrays(path, meta)
     h, mask = arrays.pop("H"), arrays.pop("mask")
     data = physical_geometry(Data(**arrays))
+    if status == "pinned" and atom_order_digest(data) != meta["input_evidence"]["atom_order_sha256"]:
+        raise ValueError("stored atom order disagrees with pinned input evidence")
     if meta.get("geometry_sha256") != array_digest(arrays) or meta.get("basis_id") != basis_id(data):
         raise ValueError("geometry or basis identity mismatch")
     if mask.dtype != torch.bool or not torch.equal(mask, _checked_mask(data, h, meta.get("unit"))):
