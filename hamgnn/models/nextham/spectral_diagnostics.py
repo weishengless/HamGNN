@@ -12,14 +12,13 @@ import numpy as np
 import torch
 
 from .spectral_diagnostics_io import HERMITIAN_ATOL, load_kpair, load_scored_kpair
-from .spectral_diagnostics_metrics import Levels, TIE_EV, expand, overlap_ranks, rank_windows
+from .spectral_diagnostics_metrics import Levels, TIE_EV, event_report, expand, overlap_ranks, rank_windows
 
 __all__ = ["SpectralReference", "diagnose", "load_kpair", "load_scored_kpair"]
 
 _NUM = 1.e-10
 _EV = 1.e-7
 _PROB = 1.e-8
-_LEAK_EVENT = .5
 _CUTOFFS = (("s4", 1.e-4), ("s3", 1.e-3), ("s2", 1.e-2))
 _ORBITALS = ("Cr-d", "Cr-f", "O-p", "Cl-p", "other")
 
@@ -544,10 +543,8 @@ class SpectralReference:
                             condition_number=float(self.s[-1] / self.s[0]))
         window = slice(*self.window)
         # Projected inversion and actual occupied Q mass are different events.
-        events = dict(projected_risk=None if edges is None else edges["separation_ev"] <= 0.,
-                      leakage_threshold_states=_LEAK_EVENT,
-                      leakage_event=None if row["leakage"] is None
-                      else row["leakage"]["states"] >= _LEAK_EVENT)
+        events = event_report(None if edges is None else edges["separation_ev"],
+                              None if row["leakage"] is None else row["leakage"]["states"])
         return dict(events=events, dimension=self.dim, occupied=self.ref.n, unit="eV",
                     rms_ev=float(delta.abs().square().mean().sqrt()),
                     reference_levels_ev=self.ref.joint[window].tolist(),

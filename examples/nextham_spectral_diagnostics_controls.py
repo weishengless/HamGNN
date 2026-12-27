@@ -64,30 +64,71 @@ def _evaluate(name, case):
     target, h, s, n = case
     result = diagnose(target, h, s, occupied=n, frontier=2 if name == "isospectral" else None)
     pair, mode = _prediction_alarms(h, s, n)
-    edges = result["edges"]
-    return dict(case=name, separation_ev=edges["separation_ev"],
-                leakage_states=result["rows"]["D0"]["leakage"]["states"],
-                risk=result["events"]["projected_risk"], leak_event=result["events"]["leakage_event"],
-                narrow=edges["narrow_separation_ev"] <= 0, pair=pair, mode=mode)
+    edges, leak = result["edges"], result["rows"]["D0"]["leakage"]
+    events = result["events"]
+    return dict(case=name, separation_ev=None if edges is None else edges["separation_ev"],
+                leakage_states=None if leak is None else leak["states"],
+                risk=events["projected_risk"], leak_event=events["leakage_event"],
+                risk_boundary=events["risk_boundary"], leakage_boundary=events["leakage_boundary"],
+                narrow=None if edges is None else edges["narrow_separation_ev"] <= 0,
+                pair=pair, mode=mode)
+
+
+def _boundary_cases():
+    t = np.array([np.diag([-1., 1.]), np.diag([-4., 3.])])
+    h = t.copy()
+    h[0] = [[0., 1.], [1., 0.]]
+    for degrees in (0, 1, 2, 5):
+        a = np.deg2rad(degrees)
+        q = np.array([[np.cos(a), -np.sin(a)], [np.sin(a), np.cos(a)]])
+        yield f"boundary-{degrees}", (q @ t @ q.T, q @ h @ q.T, np.eye(2), 2)
+    for sign in (-1, 1):
+        shifted = h.copy()
+        shifted[0, 1, 1] = sign * 1.e-5
+        yield f"offset-{sign:+}", (t, shifted, np.eye(2), 2)
+    # The occupied projector is ambiguous, but the two diagonal sectors
+    # have a definite separation of -2 eV when this is the prediction.
+    tied = np.stack([np.diag([2., 0.]), np.diag([-4., 0.])])
+    yield "reference-tie", (tied, h, np.eye(2), 2)
+    yield "prediction-tie", (t, tied, np.eye(2), 2)
 
 
 def _tables(rows):
+    """Count only available labels and predictions. Never coerce None to false."""
     result = {}
     for truth in ("risk", "leak_event"):
         result[truth] = {}
         for alarm in ("pair", "mode", "narrow"):
-            counts = Counter((row[truth], row[alarm]) for row in rows)
+            counts = Counter((row[truth], row[alarm]) for row in rows
+                             if row[truth] is not None and row[alarm] is not None)
             result[truth][alarm] = dict(tp=counts[True, True], fn=counts[True, False],
                                         fp=counts[False, True], tn=counts[False, False])
     return result
 
 
+def _summary(rows):
+    """Separate the definite-event denominators for the two physically different tests."""
+    result = {}
+    for truth, field in (("risk", "risk_boundary"), ("leak_event", "leakage_boundary")):
+        definite = [r for r in rows if r[field]["status"] == "definite"]
+        uncertain = sum(r[field]["status"] == "boundary_uncertain" for r in rows)
+        unavailable = sum(r[field]["status"] == "unavailable" for r in rows)
+        positives = sum(r[truth] for r in definite)
+        result[truth] = dict(total=len(rows), definite=len(definite), positive=positives,
+                             negative=len(definite) - positives, boundary_uncertain=uncertain,
+                             unavailable=unavailable, definite_counts=_tables(definite)[truth])
+    return result
+
+
 def controls():
-    """Preserve the first nine examples as a separate cohort."""
+    """Keep the historical nine, extended eleven and boundary probes separate."""
     original = [_evaluate(name, case) for name, case in _original_cases()]
     extra = [_evaluate(name, synthetic_case(name)) for name in ("strong-pq", "inverted-qq")]
-    return dict(original=original, additional=extra, original_counts=_tables(original),
-                extended_counts=_tables(original + extra))
+    boundary = [_evaluate(name, case) for name, case in _boundary_cases()]
+    return dict(original=original, additional=extra, boundary=boundary,
+                original_counts=_tables(original), extended_counts=_tables(original + extra),
+                boundary_counts=_tables(boundary), original_summary=_summary(original),
+                extended_summary=_summary(original + extra), boundary_summary=_summary(boundary))
 
 
 if __name__ == "__main__":

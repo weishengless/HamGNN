@@ -6,6 +6,29 @@ import numpy as np
 TIE_EV = 1.e-8
 RATIO_TIE = 1.e-12
 
+# Reporting bands for small double-precision controls, never solver tolerances.
+RISK_BAND_EV = 1.e-12
+LEAKAGE_BAND_STATES = 1.e-10
+LEAKAGE_THRESHOLD_STATES = .5
+
+
+def _boundary(distance, unit, half_width):
+    status = "unavailable"
+    if distance is not None:
+        status = "boundary_uncertain" if abs(distance) <= half_width else "definite"
+    return dict(signed_distance=distance, unit=unit, half_width=half_width, status=status,
+                raw_denominator=int(distance is not None), definite_denominator=int(status == "definite"))
+
+
+def event_report(separation_ev, leakage_states):
+    """Retain exact threshold decisions even when their sign is numerically fragile."""
+    excess = None if leakage_states is None else leakage_states - LEAKAGE_THRESHOLD_STATES
+    return dict(projected_risk=None if separation_ev is None else bool(separation_ev <= 0.),
+                leakage_event=None if excess is None else bool(excess >= 0.),
+                leakage_threshold_states=LEAKAGE_THRESHOLD_STATES,
+                risk_boundary=_boundary(separation_ev, "eV", RISK_BAND_EV),
+                leakage_boundary=_boundary(excess, "states", LEAKAGE_BAND_STATES))
+
 
 def expand(ascending, start, stop, tol=TIE_EV):
     """Expand a zero-based half-open interval through adjacent ties."""
