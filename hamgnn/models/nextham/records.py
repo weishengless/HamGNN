@@ -58,7 +58,7 @@ def array_digest(arrays):
     return digest.hexdigest()
 
 
-def check_graph_identity(graph, frame):
+def check_graph_identity(graph, frame, *, scoring_labels=False):
     """Reject conflicting tags before a forward, publication or score."""
     if getattr(graph, "split", None) == "test":
         raise ValueError("embedded graph identity is a sealed test split")
@@ -69,9 +69,11 @@ def check_graph_identity(graph, frame):
         expected = fields["dataset_id" if name == "data_version" else name]
         if name in graph and (not isinstance(graph[name], str) or graph[name] != expected):
             raise ValueError(f"embedded graph identity mismatch for {name}")
-    # Absence of labels on a geometry graph says nothing about historical exposure.
-    if "label_exposure" in graph and graph.label_exposure not in ("absent", fields["exposure"]):
-        raise ValueError("embedded graph identity mismatch for label_exposure")
+    # The role comes from the caller. A geometry archive may also carry unused labels.
+    if "label_exposure" in graph:
+        allowed = (fields["exposure"],) if scoring_labels else (fields["exposure"], "absent")
+        if not isinstance(graph.label_exposure, str) or graph.label_exposure not in allowed:
+            raise ValueError("embedded graph identity mismatch for label_exposure")
 
 
 def strict_json(text):

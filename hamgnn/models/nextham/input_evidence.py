@@ -129,7 +129,7 @@ class CheckedLabels:
                 raise ValueError("external prediction disagrees with registered input evidence")
 
     def verify(self, frame, spectral):
-        check_graph_identity(self.graph, frame)
+        check_graph_identity(self.graph, frame, scoring_labels=True)
         validate_evidence(dict(self.pins), frame)
         if spectral and self.operation == "matrix":
             raise ValueError("A14 matrix-only grant does not authorize spectra")
@@ -171,7 +171,7 @@ class InputFiles:
             raise ValueError("no verified labels for this operation")
         validate_evidence(dict(self.pins), frame)
         graph = _checked_graph(pinned_bytes(self.labels, self.pins["labels_sha256"]))
-        check_graph_identity(graph, frame)
+        check_graph_identity(graph, frame, scoring_labels=True)
         atom_ids(graph)
         return CheckedLabels(graph, self.pins, _label_fingerprint(graph), self.operation, self.external)
 

@@ -300,3 +300,43 @@ def test_separately_pinned_scores_must_describe_the_same_magnetic_state(tmp_path
     else:
         assert len(pair_scores(results)) == 1
         assert len(aggregate_scores(results)) == 2
+
+
+@pytest.mark.parametrize("tag", ["seen", "unknown", "absent"])
+def test_fresh_a14_label_registration_cannot_override_exposure(tmp_path, tag):
+    from hamgnn.models.nextham.input_evidence import load_a14_inputs
+    from test_nextham_inference_a14 import authorize, roster
+
+    manifest, private = tmp_path / "release", tmp_path / "inputs"
+    pin = save_rows(manifest, roster())
+    frame = authorize(manifest, pin)["f0"]
+    row, h = inputs(tmp_path, frame=frame)
+    # Repin the actual archives and the entire private map for every tag.
+    for key, value in (("graph", "absent"), ("labels", tag)):
+        path = tmp_path / row[key]
+        with np.load(path, allow_pickle=True) as data:
+            graph = data["graph"].item()[0]
+        graph.label_exposure = value
+        np.savez(path, graph={0: graph})
+        row[key + "_sha256"] = sha(path)
+    args = dict(manifest_sha256=pin, data_version="mock-v2", panel="synthetic", frame_ids=["f0"],
+                input_map=private, map_sha256=save_rows(private, [dict(row, grant_sha256=pin)]))
+    (_, predict), = load_a14_inputs(manifest, operation="inference", **args)
+    (_, score), = load_a14_inputs(manifest, operation="spectrum", **args)
+    packet = predict.load_inputs(frame)
+    path = tmp_path / "p.json"
+    store(path, packet.graph, h, frame=frame, inputs=packet)
+    pairs = tmp_path / "pairs"
+    if tag != "seen":
+        with pytest.raises(ValueError, match="label_exposure"):
+            score.load_labels(frame)
+        assert not pairs.exists()
+        return
+    labels = score.load_labels(frame)
+    assert all(k in labels.graph for k in ("Hon", "Hoff", "Son", "Soff"))
+    good = score_prediction(path, labels, frame=frame, occupied=51, kpair_dir=tmp_path / "ok")
+    assert good["input_status"] == "pinned" and good["matrix"]["all"]["both"]["mae_ev"] == 0.
+    labels.graph.label_exposure = "absent"
+    with pytest.raises(ValueError, match="label_exposure"):
+        score_prediction(path, labels, frame=frame, occupied=51, kpair_dir=pairs)
+    assert not pairs.exists()

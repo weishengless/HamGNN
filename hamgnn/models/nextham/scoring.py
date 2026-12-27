@@ -165,7 +165,7 @@ def score_prediction(path, labels, *, frame, source=None, occupied=None, kpoints
     checked = labels if isinstance(labels, CheckedLabels) else None
     if checked is not None:
         labels = checked.verify(frame, occupied is not None)
-    check_graph_identity(labels, frame)
+    check_graph_identity(labels, frame, scoring_labels=True)
     prediction = read_prediction(path, frame=frame, source=source)
     if checked is not None:
         checked.check_prediction(prediction.metadata, prediction.h)

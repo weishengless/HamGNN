@@ -79,3 +79,20 @@ def test_external_swap_is_rejected_before_any_pair(tmp_path):
     store(path, labels, unit="eV")
     with pytest.raises(ValueError, match="identity"):
         score_prediction(path, g, frame=FRAME)
+
+
+@pytest.mark.parametrize("tag", ["seen", "unknown", "absent", None])
+def test_label_exposure_is_checked_in_the_scoring_role(tmp_path, tag):
+    """Require an explicit scoring tag to match and keep untagged legacy labels usable."""
+    g = dimer()
+    path = tmp_path / "f0.json"
+    store(path, g, unit="eV")
+    if tag is not None:
+        g.label_exposure = tag
+    pairs = tmp_path / "pairs"
+    if tag in ("absent", "unknown"):
+        with pytest.raises(ValueError, match="label_exposure"):
+            score_prediction(path, g, frame=FRAME, occupied=2, kpair_dir=pairs)
+        assert not pairs.exists()
+    else:
+        assert score_prediction(path, g, frame=FRAME)["input_status"] == "unverified"
