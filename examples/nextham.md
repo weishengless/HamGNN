@@ -156,9 +156,9 @@ symmetry-forbidden channels by about 316 each. For `v` well above
 `eps` the original gain is recovered. This smooth interpolation uses
 the same invariant for all components and preserves position gradients.
 
-Earlier experimental weights still load, but predictions can change.
-Use the original revision for exact comparisons and revalidate any
-checkpoint before reuse.
+Earlier bare state dictionaries still load, but predictions can change.
+Use the original revision for historical comparisons. The training example
+requires [explicit v1 migration](nextham_training.md#checkpoint-identity-and-migration).
 
 This variant targets collinear calculations without SOC. The upstream
 ABACUS SOC weights, four separate distance models and auxiliary trace objective

@@ -102,6 +102,28 @@ and files fixed. The resume check includes selected paths, sizes and
 modification times, radii and supplied moments. It does not hash the large
 graph payloads. Keep a distinct checkpoint path for each experiment.
 
+### Checkpoint identity and migration
+
+Format 2 records a separate model semantics ID for periodic exchange and
+the [smooth non-scalar normalization](nextham.md#relation-to-upstream).
+Identical parameter names and shapes cannot detect this change. Ordinary
+loads reject v1, missing or unknown versions and incompatible semantics.
+Keep the same execution policy and environment for a restart comparison.
+
+To reuse a trusted v1 example checkpoint, supply the original configuration
+and files and a **new** destination. Only this explicit mode accepts v1.
+
+```bash
+python -m examples.nextham_train --config baseline.yaml \
+    --migrate-v1-from legacy.pt --checkpoint runs/migrated.pt
+```
+
+Migration loads compatible model weights and the reference coefficient,
+validates at epoch zero under the new semantics and starts a new AdamW
+and schedule. The origin includes the source path, SHA-256, format, epoch
+and destination semantics. A v1 file cannot identify the original forward
+rule. Use its original revision for historical comparisons.
+
 ## What the spectral terms measure
 
 The default training loss is mean squared error in eV² over active entries

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Single-device NextHAM experiment for labelled, collinear OpenMX graphs."""
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -18,6 +19,12 @@ from hamgnn.models.nextham import NextHAMRepresentation
 from hamgnn.models.nextham.reciprocal import assemble_k
 from hamgnn.models.nextham.subspace import SubspaceReference
 from hamgnn.models.nextham.training_data import TrainingData
+
+
+# Bump the format for a new file schema, and the semantics whenever the
+# same weights would implement a different forward function.
+_FORMAT_VERSION = 2
+_MODEL_SEMANTICS = "periodic-collinear-v2/smooth-nonscalar-rms-eps1e-5"
 
 
 @dataclass
@@ -201,9 +208,77 @@ def _save(path, **state):
         tmp.unlink(missing_ok=True)
 
 
-def run(cfg, checkpoint, *, device="cpu", resume=False, evaluate=False, stop_after=None):
-    """Start, resume at an epoch boundary or evaluate the saved model."""
+def _data_and_meta(cfg):
+    data = TrainingData(cfg.npz, cfg.split, radii=cfg.radii, moments=cfg.moments,
+                        cutoff=cfg.cutoff, width=cfg.width)
+    meta = dict(version=_FORMAT_VERSION, model_semantics=_MODEL_SEMANTICS,
+                config=asdict(cfg), train=data.train_idx, val=data.val_idx,
+                sources=data.source_signature(), basis=data.basis_def,
+                radii=data.radii, exchange_mode="periodic")
+    return data, meta
+
+
+def _load(path, meta, *, migrate_v1=False):
+    """Check the file independently of the caller's expected metadata."""
+    with open(path, "rb") as stream:
+        state = torch.load(stream, map_location="cpu", weights_only=True)
+        saved = state.get("meta") if isinstance(state, dict) else None
+        version = saved.get("version") if isinstance(saved, dict) else None
+        required = 1 if migrate_v1 else _FORMAT_VERSION
+        if type(version) is not int or version != required:
+            raise ValueError(f"checkpoint version mismatch: got version {version!r}, expected {required}")
+        expected = meta
+        if migrate_v1:
+            # v1 carried no forward identity. Never infer one or reuse its optimizer.
+            expected = dict(meta, version=1)
+            del expected["model_semantics"]
+        elif saved.get("model_semantics") != _MODEL_SEMANTICS:
+            raise ValueError("missing or incompatible checkpoint model semantics")
+        if saved != expected:
+            raise ValueError("checkpoint configuration, data, basis or split mismatch")
+        if not migrate_v1:
+            return state
+
+        epoch = state.get("epoch")
+        if type(epoch) is not int or not 0 <= epoch <= meta["config"]["epochs"]:
+            raise ValueError("invalid legacy checkpoint epoch")
+        if not isinstance(state.get("model"), dict):
+            raise ValueError("missing legacy model state")
+        stream.seek(0)
+        digest = hashlib.sha256()
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    origin = dict(checkpoint=str(path), sha256=digest.hexdigest(), epoch=epoch,
+                  version=version, model_semantics=_MODEL_SEMANTICS)
+    return dict(model=state["model"], origin=origin)
+
+
+def _migrate_weights(model, weights):
+    # Extra state can otherwise replace a fixed coefficient, unit or taper
+    # despite a matching configuration and a strict state-dict load.
+    reference = model[1].overlap_reference
+    expected = reference.get_extra_state()
+    saved = weights.get("1.overlap_reference._extra_state", {})
+    if not isinstance(saved, dict):
+        raise ValueError("invalid legacy checkpoint reference")
+    if expected["mode"] == "fit":
+        expected.update(coefficient=saved.get("coefficient"), ready=True)
+    if saved != expected:
+        raise ValueError("legacy checkpoint reference mismatch")
+    for name, parameter in model.named_parameters():
+        value = weights.get(name)
+        if (not isinstance(value, torch.Tensor) or value.dtype != parameter.dtype
+                or value.shape != parameter.shape or not torch.isfinite(value).all()):
+            raise ValueError(f"incompatible legacy parameter {name}")
+    model.load_state_dict(weights, strict=True)
+
+
+def run(cfg, checkpoint, *, device="cpu", resume=False, evaluate=False, stop_after=None,
+        migrate_v1_from=None):
+    """Start, explicitly migrate weights, resume or evaluate a saved run."""
     path = Path(checkpoint)
+    if sum((resume, evaluate, migrate_v1_from is not None)) > 1:
+        raise ValueError("choose one of resume, evaluate or migrate_v1_from")
     if path.exists() and not (resume or evaluate):
         raise FileExistsError(f"{path} already exists, use --resume or a fresh checkpoint path")
     if stop_after is not None and not 1 <= stop_after <= cfg.epochs:
@@ -217,19 +292,21 @@ def run(cfg, checkpoint, *, device="cpu", resume=False, evaluate=False, stop_aft
         torch.backends.cuda.matmul.allow_tf32 = False
         torch.backends.cudnn.allow_tf32 = False
     torch.manual_seed(cfg.seed)
-    data = TrainingData(cfg.npz, cfg.split, radii=cfg.radii, moments=cfg.moments,
-                        cutoff=cfg.cutoff, width=cfg.width)
-    meta = dict(version=1, config=asdict(cfg), train=data.train_idx, val=data.val_idx,
-                sources=data.source_signature(),
-                basis=data.basis_def, radii=data.radii, exchange_mode="periodic")
+    data, meta = _data_and_meta(cfg)
     if resume or evaluate:
-        state = torch.load(path, map_location="cpu", weights_only=True)
-        if state["meta"] != meta:
-            raise ValueError("checkpoint configuration, data, basis or split mismatch")
+        state = _load(path, meta)
+    elif migrate_v1_from is not None:
+        state = _load(migrate_v1_from, meta, migrate_v1=True)
     model = make_model(data, cfg).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
     epoch = 0
-    if resume or evaluate:
+    origin = None
+    if migrate_v1_from is not None:
+        _migrate_weights(model, state["model"])
+        origin = state["origin"]
+        del state
+    elif resume or evaluate:
+        origin = state.get("origin")
         model.load_state_dict(state["model"])
         epoch = state["epoch"]
         if resume:
@@ -239,7 +316,7 @@ def run(cfg, checkpoint, *, device="cpu", resume=False, evaluate=False, stop_aft
         model[1].overlap_reference.fit(data.train_graphs)
     _log("setup", epoch=epoch, device=str(device), train=len(data.train_idx), val=len(data.val_idx),
          trainable=sum(p.numel() for p in model.parameters() if p.requires_grad),
-         coefficient_ev=model[1].overlap_reference.coefficient, weights=cfg.weights)
+         coefficient_ev=model[1].overlap_reference.coefficient, weights=cfg.weights, origin=origin)
     last = stop_after or cfg.epochs
     if evaluate or epoch == 0 or epoch >= last:
         summary = validate(model, data, cfg, device, epoch)
@@ -249,7 +326,7 @@ def run(cfg, checkpoint, *, device="cpu", resume=False, evaluate=False, stop_aft
             if current % cfg.validate_every == 0 or current == last:
                 summary = validate(model, data, cfg, device, current)
             _save(path, meta=meta, epoch=current, model=model.state_dict(),
-                  optimizer=optimizer.state_dict())
+                  optimizer=optimizer.state_dict(), origin=origin)
     if device.type == "cuda":
         _log("memory", peak_cuda_mib=torch.cuda.max_memory_allocated(device) / 2**20)
     return summary
@@ -264,10 +341,12 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--resume", action="store_true")
     mode.add_argument("--evaluate", action="store_true")
+    mode.add_argument("--migrate-v1-from", type=Path,
+                      help="import legacy v1 weights and reference into a fresh run")
     args = parser.parse_args()
     config = Config(**yaml.safe_load(args.config.read_text(encoding="utf-8")))
     run(config, args.checkpoint, device=args.device, stop_after=args.stop_after,
-        resume=args.resume, evaluate=args.evaluate)
+        resume=args.resume, evaluate=args.evaluate, migrate_v1_from=args.migrate_v1_from)
 
 
 if __name__ == "__main__":
