@@ -1,0 +1,239 @@
+# SPDX-License-Identifier: GPL-3.0-only
+"""Compare a completed physical-H prediction with independent OpenMX labels."""
+import math
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from ...utils.constants import au2ang
+from ..overlap_reference import _EV, _graph_unit, _tensor, physical_blocks
+from .band_edges import band_edges
+from .geometry import masks
+from .prediction_io import (basis_id, fractional_point, frame_fields, physical_geometry,
+                            read_prediction, source_fields, write_kpair)
+from .reciprocal import assemble_pair
+from .subspace import SubspaceReference
+
+
+# Bohr. Allow rounding a wrapped packed FP32 position, never a nearest-site match.
+_POSITION_ATOL = 1.e-5
+
+
+def _aligned(prediction, labels):
+    """Reindex onsite and directed images in label order, including cell wraps."""
+    p, r = prediction.geometry, labels
+    n = len(r.z)
+    if (len(p.z) != n or ("atom_ids" in p) != ("atom_ids" in r)
+            or ("cell" in p) != ("cell" in r)):
+        raise ValueError("atom or cell identity mismatch")
+    # Index into labels for each prediction atom. Never infer a permutation from Z.
+    mapping = torch.arange(n)
+    if "atom_ids" in p:
+        lookup = {v: i for i, v in enumerate(r.atom_ids.tolist())}
+        if set(lookup) != set(p.atom_ids.tolist()):
+            raise ValueError("atom ID mismatch")
+        mapping = torch.tensor([lookup[v] for v in p.atom_ids.tolist()])
+    if (not torch.equal(p.z, r.z[mapping])
+            or not torch.equal(p.reference_orbitals, r.reference_orbitals[mapping])):
+        raise ValueError("element or orbital mismatch in registered atom order")
+    delta = p.pos.double() - r.pos[mapping].double()
+    wrap = torch.zeros_like(delta, dtype=torch.long)
+    if "cell" in r:
+        cell = r.cell.double()
+        if not torch.allclose(p.cell.double(), cell, rtol=0., atol=1e-6):
+            raise ValueError("cell mismatch")
+        wrap = torch.linalg.solve(cell.T, delta.T).T.round().long()
+        delta -= wrap.double() @ cell
+    if delta.abs().max() > _POSITION_ATOL:
+        raise ValueError("atomic positions differ beyond a verified lattice wrap")
+    i, j = p.edge_index
+    shift = p.cell_shift + wrap[j] - wrap[i]
+    keys = torch.cat((mapping[p.edge_index].T, shift), dim=1)
+    rows = {tuple(key): idx for idx, key in enumerate(keys.tolist())}
+    reference = torch.cat((r.edge_index.T, r.cell_shift), dim=1)
+    order = [rows.get(tuple(key)) for key in reference.tolist()]
+    if len(order) != len(i) or None in order:
+        raise ValueError("directed periodic images do not match")
+    order = torch.tensor(order, dtype=torch.long)
+    if not torch.equal(p.inv_edge_idx[order], order[r.inv_edge_idx]):
+        raise ValueError("reverse image mismatch")
+    return prediction.h[torch.cat((mapping.argsort(), n + order))]
+
+
+def _moments(count, signed, absolute, squared, peak):
+    return dict(count=count, signed_sum_ev=signed, abs_sum_ev=absolute, squared_sum_ev2=squared,
+                mean_error_ev=signed / count if count else None,
+                mae_ev=absolute / count if count else None,
+                rmse_ev=math.sqrt(squared / count) if count else None, max_abs_ev=peak)
+
+
+def _measure(values):
+    x = values.numpy()
+    if not x.size:
+        return dict(_moments(0, 0., 0., 0., None), p95_abs_ev=None)
+    absolute = np.abs(x)
+    return dict(_moments(x.size, float(x.sum()), float(absolute.sum()), float((x*x).sum()),
+                         float(absolute.max())), p95_abs_ev=float(np.quantile(absolute, .95)))
+
+
+def _matrix(data, error, active):
+    """Directed spin entries and spin combinations have different denominators."""
+    n = len(data.z)
+    i, j = data.edge_index
+    distance = (data.pos[j].double() + data.nbr_shift.double() - data.pos[i].double()).norm(dim=1)
+    near = distance * au2ang < 4.
+    row = torch.arange(len(active))
+    groups = dict(all=row, onsite=row[:n], near=row[n:][near], far=row[n:][~near])
+    result = {}
+    for name, rows in groups.items():
+        mask = active[rows]
+        up, down = (error[rows, spin][mask] for spin in (0, 1))
+        result[name] = dict(both=_measure(torch.cat((up, down))),
+                            up=_measure(up), down=_measure(down),
+                            C=_measure((up + down) * .5), D=_measure((up - down) * .5))
+    for channel, total in result["all"].items():
+        expected = int(active.sum()) * (2 if channel == "both" else 1)
+        if total["count"] != expected:
+            raise ValueError("incorrect active-entry count")
+        for key in ("count", "abs_sum_ev", "squared_sum_ev2", "signed_sum_ev"):
+            parts = math.fsum(result[g][channel][key] for g in ("onsite", "near", "far"))
+            tol = 1e-12 * total["abs_sum_ev"] if key == "signed_sum_ev" else 0.
+            if not math.isclose(parts, total[key], rel_tol=1e-12, abs_tol=tol):
+                raise ValueError(f"inconsistent {channel} {key}")
+    return result
+
+
+def _spectrum(data, labels, target, predicted, frame, source, occupied, kpoints, tol, strict, out):
+    if occupied is None:
+        if kpoints is not None or strict or out is not None:
+            raise ValueError("explicit occupied count required for spectra")
+        return dict(status="not_requested")
+    if type(occupied) is not int or not 0 < occupied < 2 * int(data.reference_orbitals.sum()):
+        raise ValueError("invalid joint occupied count")
+    if type(tol) not in (int, float) or not 0 <= tol < math.inf:
+        raise ValueError("invalid degeneracy tolerance")
+    mesh = [[0., 0., 0.]] if kpoints is None else [fractional_point(k) for k in kpoints]
+    if not mesh or len(set(map(tuple, mesh))) != len(mesh):
+        raise ValueError("supply one or more distinct k points")
+    if not frame["eligible_spectrum"] or not all(k in labels for k in ("Son", "Soff")):
+        reason = "ineligible" if not frame["eligible_spectrum"] else "missing_physical_S"
+        if strict or out is not None:
+            raise ValueError(f"spectral calculation unavailable: {reason}")
+        return dict(status="unavailable", reason=reason, occupied=occupied)
+    for name in ("Son", "Soff"):
+        data[name] = _tensor(labels, name).detach().cpu()
+    if out is not None:
+        out = Path(out)
+        out.mkdir(parents=True, exist_ok=False)
+    points = []
+    for index, k in enumerate(mesh):
+        href, hpred, overlap = assemble_pair(data, target, predicted, k)
+        ref = SubspaceReference(href, overlap, occupied=occupied, degeneracy_tol=tol,
+                                projections=False)
+        energies = ref.predicted_energies(hpred)
+        edge = band_edges(ref.target_energies, energies, occupied, tol)
+        a, b = ref.target_spectrum, ref.describe(energies)
+        point = dict(k_frac=k, reference_gap_ev=a.gap_ev, prediction_gap_ev=b.gap_ev,
+                     gap_error_ev=b.gap_ev - a.gap_ev,
+                     reference_up=list(a.spin_up_range), prediction_up=list(b.spin_up_range),
+                     margin_ev=edge.margin_ev,
+                     edge_rmse_ev=None if edge.loss is None else math.sqrt(edge.loss.item()))
+        if out is not None:
+            file = out / f"k{index:04d}.json"
+            header = write_kpair(file, href, hpred, overlap, frame=frame, source=source,
+                                 k_frac=k, occupied=occupied, basis_id=basis_id(data))
+            point.update(kpair=file.name, npz_sha256=header["npz_sha256"])
+        points.append(point)
+        del href, hpred, overlap, ref
+    return dict(status="ok", occupied=occupied, degeneracy_tol_ev=tol, points=points)
+
+
+@torch.no_grad()
+def score_prediction(path, labels, *, frame, source=None, occupied=None, kpoints=None,
+                     degeneracy_tol=1e-8, strict_spectrum=False, kpair_dir=None):
+    """Read and match a committed prediction. All reported energy errors are in eV."""
+    identity = frame_fields(frame)
+    if not identity["eligible_matrix"]:
+        raise ValueError("frame is ineligible for matrix scoring")
+    prediction = read_prediction(path, frame=frame, source=source)
+    if getattr(labels, "spin_order", ["up", "down"]) != ["up", "down"]:
+        raise ValueError("expected up then down labels")
+    for key in ("dataset_id", "panel", "parent_id", "frame_id", "split"):
+        if key in labels and labels[key] != identity[key]:
+            raise ValueError("embedded label identity mismatch")
+    data = physical_geometry(labels)
+    predicted = _aligned(prediction, data).double() * _EV[prediction.metadata["unit"]]
+    data.reference_unit = _graph_unit(labels)
+    for name in ("Hon", "Hoff"):
+        data[name] = _tensor(labels, name).detach().cpu()
+    on, off = masks(data)
+    target = torch.cat(physical_blocks(data, "H", on, off, data.inv_edge_idx))
+    target = target.double() * _EV[data.reference_unit]
+    data.reference_unit = "eV"
+    matrix = _matrix(data, predicted - target, torch.cat((on, off)).flatten(1))
+    spectrum = _spectrum(data, labels, target, predicted, frame, prediction.metadata, occupied,
+                         kpoints, degeneracy_tol, strict_spectrum, kpair_dir)
+    return dict(schema="nhg-score-v1", **identity, **source_fields(prediction.metadata),
+                basis_id=basis_id(data), prediction_sha256=prediction.metadata["record_sha256"],
+                matrix=matrix, spectrum=spectrum)
+
+
+def _mean_metrics(records):
+    keys = ("mean_error_ev", "mae_ev", "rmse_ev", "max_abs_ev", "p95_abs_ev")
+    return {k: math.fsum(r[k] for r in records) / len(records) if records else None for k in keys}
+
+
+def _aggregate_channel(rows, region, channel):
+    groups = {}
+    records = []
+    for row in rows:
+        entry = row["matrix"][region][channel]
+        if entry["count"]:
+            records.append(entry)
+            parents = groups.setdefault(row["seed_id"], {})
+            parents.setdefault(row["parent_id"], []).append(entry)
+    seeds = [_mean_metrics([_mean_metrics(frames) for frames in parents.values()])
+             for parents in groups.values()]
+    # Only additive quantities and max pool exactly without the original samples.
+    pooled = _moments(sum(r["count"] for r in records),
+                      math.fsum(r["signed_sum_ev"] for r in records),
+                      math.fsum(r["abs_sum_ev"] for r in records),
+                      math.fsum(r["squared_sum_ev2"] for r in records),
+                      max((r["max_abs_ev"] for r in records), default=None))
+    return dict(contributing_frames=len(records), contributing_seeds=len(groups),
+                parents_per_seed={seed: len(parents) for seed, parents in groups.items()},
+                pooled=pooled, equal_frame=_mean_metrics(records),
+                equal_parent_seed=_mean_metrics(seeds))
+
+
+def aggregate_scores(rows):
+    """Reduce scalar frame reports by data version, panel, role and model.
+
+    Within a seed, average frames within each parent before giving those parents
+    equal weight. Finally average the seed means. Empty groups have no vote.
+    """
+    fields = ("dataset_id", "panel", "split", "exposure", "model_id")
+    groups, frames, checkpoints, seen = {}, {}, {}, set()
+    for row in rows:
+        if row["schema"] != "nhg-score-v1":
+            raise ValueError("expected a frame score")
+        key = tuple(row[k] for k in fields)
+        frame = (row["dataset_id"], row["frame_id"])
+        identity = (row["panel"], row["parent_id"], row["split"], row["exposure"], row["basis_id"])
+        if frames.setdefault(frame, identity) != identity:
+            raise ValueError("inconsistent identity for the same frame")
+        run = (row["dataset_id"], row["model_id"], row["seed_id"])
+        if checkpoints.setdefault(run, row["checkpoint_id"]) != row["checkpoint_id"]:
+            raise ValueError("cannot pool multiple checkpoints of one model and seed")
+        if (run, frame) in seen:
+            raise ValueError("duplicate frame score")
+        seen.add((run, frame))
+        groups.setdefault(key, []).append(row)
+    result = []
+    for key, rows in sorted(groups.items()):
+        matrix = {region: {ch: _aggregate_channel(rows, region, ch) for ch in channels}
+                  for region, channels in rows[0]["matrix"].items()}
+        result.append(dict(zip(fields, key), frames=len(rows), matrix=matrix,
+                           checkpoints={r["seed_id"]: r["checkpoint_id"] for r in rows}))
+    return result
