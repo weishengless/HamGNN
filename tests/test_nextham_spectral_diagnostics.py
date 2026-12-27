@@ -173,7 +173,8 @@ def test_filling_ties_never_select_an_arbitrary_projector(ref_tied, same_spin):
     assert row["spin_up_range"] == ([2, 2] if same_spin else [1, 2])
     assert row["spin_up"] == (2 if same_spin else None)
     assert result["rows"]["D0"]["leakage"] is None
-    assert result["rows"]["D0"]["wrong_up"] is None
+    assert result["rows"]["D0"]["historical_wrong_up"] is None
+    assert result["rows"]["D0"]["wrong_up"] is (False if same_spin else None)
     if ref_tied:
         assert result["edges"] is None and "D2" not in result["rows"]
         assert (result["rows"]["D0"]["margin_ev"] is None) == (not same_spin)

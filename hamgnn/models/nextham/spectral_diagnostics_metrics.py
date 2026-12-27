@@ -16,15 +16,54 @@ def expand(ascending, start, stop, tol=TIE_EV):
     return start, stop
 
 
+def rank_windows(d, occupied, window=None, frontier=None):
+    """Return zero-based half-open fixed energy and projection intervals."""
+    n = occupied
+    if type(n) is not int or not 0 < n < 2 * d:
+        raise ValueError("occupied must be between 1 and 2*D-1 for a spacing")
+    if window is None:
+        window = (max(1, n - 10), min(2 * d, n + 10))
+    if (not isinstance(window, (list, tuple)) or len(window) != 2
+            or any(type(i) is not int for i in window)
+            or not 1 <= window[0] <= n < window[1] <= 2 * d):
+        raise ValueError("window must be a one-based rank interval covering N and N+1")
+    interval = (window[0] - 1, window[1])
+    if frontier is None:
+        frontier = min(n, 2 * d - n, 8)
+    if type(frontier) is not int or not 1 <= frontier <= min(n, 2 * d - n):
+        raise ValueError("frontier must fit both sides of the filling")
+    return interval, (n - frontier, n + frontier)
+
+
+def _matched_ranks(ratios, low):
+    # Never split a high-end cluster to force a control of exactly equal rank.
+    cut, _ = expand(ratios, len(ratios) - low, len(ratios), RATIO_TIE)
+    high = len(ratios) - cut
+    return dict(rank=low, high_rank=high, rank_difference=high - low,
+                rank_mismatch=high != low, empty=low == 0, full=low == len(ratios))
+
+
 def overlap_ranks(s, threshold):
-    """Low and matched high ranks on the unmodified, ascending S spectrum."""
+    """Select whole clusters, including a cluster tied to the cutoff itself.
+
+    Treat the cutoff as a virtual member during clustering. It can connect
+    neighbors on either side and can touch the first value even if raw_rank
+    is zero. Report the original exact comparison and both possible ranks.
+    """
     ratios = s / s[-1]
     raw = int(np.searchsorted(ratios, threshold, side="right"))
-    _, low = expand(ratios, 0, raw, RATIO_TIE)
-    cut, _ = expand(ratios, len(s) - low, len(s), RATIO_TIE)
-    high = len(s) - cut
-    return dict(threshold=threshold, raw_rank=raw, rank=low, high_rank=high,
-                rank_difference=high - low, empty=low == 0, full=low == len(s))
+    distances = np.abs(ratios - threshold)
+    touching = np.flatnonzero(distances <= RATIO_TIE)
+    low, cluster, excluded = raw, None, None
+    if touching.size:
+        start, low = expand(ratios, int(touching[0]), int(touching[-1]) + 1, RATIO_TIE)
+        cluster = dict(first=start + 1, last=low, size=low - start,
+                       min_ratio=float(ratios[start]), max_ratio=float(ratios[low - 1]))
+        excluded = _matched_ranks(ratios, start)
+    return dict(threshold=threshold, raw_rank=raw, ratio_tie=RATIO_TIE,
+                distance_to_threshold=float(distances.min()), boundary_cluster=cluster,
+                rank_sensitive=cluster is not None, excluded=excluded,
+                **_matched_ranks(ratios, low))
 
 
 class Levels:
@@ -80,11 +119,19 @@ class Levels:
                 break
             start, stop = left, right
         margin = self.margin(reference.counts)
-        unique = not (self.ambiguous or reference.ambiguous)
+        # A disjoint pair of intervals rules out every common filling. For
+        # overlapping intervals only two singletons certify equal counts.
+        disjoint = self.bounds[1] < reference.bounds[0] or reference.bounds[1] < self.bounds[0]
+        counts_known = self.up is not None and reference.up is not None
+        wrong = disjoint if disjoint or counts_known else None
+        negative = margin < 0 if margin is not None else None
+        legacy = not (self.ambiguous or reference.ambiguous)
         return dict(gap_ev=self.gap, gap_error_ev=self.gap - reference.gap,
                     margin_ev=margin, margin_error_ev=None if margin is None else margin - reference.gap,
                     spin_up=self.up, spin_up_range=self.bounds, ambiguous=self.ambiguous,
-                    negative_margin=(margin < 0) if unique else None,
-                    wrong_up=(self.up != reference.up) if unique else None,
+                    count_certain=self.up is not None, projector_unique=not self.ambiguous,
+                    definite_count_conflict=disjoint, wrong_up=wrong, negative_margin=negative,
+                    historical_wrong_up=wrong if legacy else None,
+                    historical_negative_margin=negative if legacy else None,
                     fixed_window=fixed, window=self._errors(reference, start, stop),
                     leakage=None)

@@ -40,22 +40,93 @@ For `minus` an empty up state at 10 eV moves to −0.1 eV and displaces the
 state at 0. The up count stays correct. The narrow separation stays at
 +1 eV. Even a positive signed margin can therefore hide a state exchange.
 
-## Input and output
+## Verified spectral intake
+
+Use the digest of the **intended** spectrum point from an independently
+frozen B score. A digest copied from an incoming header cannot detect
+substitution by another complete, valid sample. No B import is required.
+
+```bash
+python -m examples.nextham_spectral_diagnostics --kpair sample.json \
+    --expected-record-sha256 "$EXPECTED_RECORD_SHA256"
+```
+
+Alternatively, let C select the matching point from a pinned `frames.jsonl`.
+Keep the score, its trusted file digest and the intended identity separate
+from the incoming files.
+
+```bash
+python -m examples.nextham_spectral_diagnostics --kpair sample.json \
+    --score-receipt frozen/frames.jsonl --receipt-sha256 "$SCORES_SHA256" \
+    --intent frozen/intent.json
+```
+
+The intent JSON contains `dataset_id`, `panel`, `split`, `exposure`, `parent_id`,
+`frame_id`, `seed_id`, `model_id`, `checkpoint_id`, `k_frac`, `occupied`,
+`basis_id`, `prediction_sha256`, `label_sha256`, `eligible_spectrum=true`
+and `degeneracy_tol_ev=1e-8`. Use the paired seed designation such as
+`B1`, never an initialization or order seed in its place. Construct the
+intent from the authorized request and independently checked operands.
+Do not include NPZ or record digests in the intent. The reader requires
+one score row for the sample, one point for k, an eligible successful
+spectrum, and agreement on all identity fields, filling, basis, operands
+and tolerance. Missing or duplicate matches fail. The JSON marker supplied
+to the reader selects its sibling NPZ. Row order and file locators in
+the score do not select the payload.
 
 ```python
+import os
 from hamgnn.models.nextham.spectral_diagnostics import (
-    SpectralReference, diagnose, load_kpair,
+    SpectralReference, diagnose, load_kpair, load_scored_kpair,
 )
 
-meta, target, predicted, overlap = load_kpair("sample.json")
+if "EXPECTED_RECORD_SHA256" in os.environ:
+    pair = load_kpair("sample.json", expected_record_sha256=os.environ["EXPECTED_RECORD_SHA256"])
+else:
+    pair = load_scored_kpair("sample.json", receipt="frozen/frames.jsonl",
+                             receipt_sha256=os.environ["SCORES_SHA256"], intent="frozen/intent.json")
+assert pair.verified
+meta, target, predicted, overlap = pair
 result = diagnose(target, predicted, overlap, occupied=meta["occupied"])
 print(result["rows"]["D0"]["leakage"])
-print(result["edges"])  # None when the reference filling cuts a tie
-
+print(result["events"])
 # For several predictions at exactly the same k point, cache the reference.
 ref = SpectralReference(target, overlap, occupied=meta["occupied"])
 report = ref.diagnose(predicted)
 ```
+
+The loader returns a four-element sequence with the original metadata.
+`pair.verification` and the CLI's separate `verification.status` distinguish
+the following cases.
+
+| Status | What was checked | `verified` |
+|---|---|---|
+| `receipt_verified` | Internal record, independent expected record digest and payload | true |
+| `self_checked_unverified` | Complete R1 record and payload, no external receipt | false |
+| `legacy_unverified` | Original v1 layout and payload only | false |
+| `synthetic` | CLI-generated in-memory example | false |
+
+A scored `nhg-kpair-v1` header adds all seven fields `dataset_id`, `exposure`,
+`eligible_spectrum`, `degeneracy_tol_ev`, `prediction_sha256`, `label_sha256`
+and `record_sha256`. Partial extensions, duplicate JSON keys, unsupported
+tolerances and sealed test roles are errors. The label digest links the
+score to the ordered geometry, active slots, physical H and physical S.
+The prediction digest links back to B's prediction record. Validate any
+input grant and ordered atom and moment evidence at the source. Checking
+the receipt only establishes consistency with that trusted record.
+
+The record digest uses SHA-256 of the UTF-8 bytes of
+`json.dumps(fields, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)`.
+Include the entire header, including `npz_sha256`, except `record_sha256`
+itself. The reader checks both record digests before opening the NPZ,
+then hashes the actual sibling NPZ bytes before decoding. Only
+`H_ref`, `H_pred` and `S` are accepted with `allow_pickle=False`. Each
+matrix must be finite and have max |X−X†| ≤ 10⁻¹⁰ with zero relative
+slack. Changing only N from 2 to 1 in the identity-overlap example can
+change g from 2 to 1 eV. A legacy file cannot establish the intended N.
+A verified read rejects legacy and stripped records.
+
+## Physical arrays and legacy fixture
 
 `H_ref` and `H_pred` are final [2,D,D] eV arrays or tensors in up/down order.
 `S` is one dimensionless physical [D,D] matrix shared across spins. Pass
@@ -66,21 +137,18 @@ throughout. When starting with directed OpenMX graph blocks, use
 exp(+2πi k·R). Never add H₀, shift, taper, or substitute a geometric
 reference overlap at this stage.
 
-For file input, use `python -m examples.nextham_spectral_diagnostics --kpair sample.json`.
-Supply UTF-8 JSON and a same-stem NPZ with exactly `H_ref`, `H_pred` and `S`.
-The producer finishes the NPZ first, computes its lowercase SHA-256 and
-atomically publishes the JSON last. Only read a completed pair from a known
-producer. The reader checks the digest before loading with `allow_pickle=False`.
-The digest checks bytes. The caller must separately check data version,
-eligibility, identity and the declared basis order against the producer.
-The reader rejects sealed test input.
-
-The following example publishes the small analytic fixture in a fresh folder.
+The old command `python -m examples.nextham_spectral_diagnostics --kpair sample.json`
+remains available for explicitly unverified diagnostics. The following
+example preserves the original nonorthogonal v1 fixture. Use an empty
+directory. Finish the NPZ first, then publish JSON last without overwriting
+an existing name. For scored exports use the B writer.
 
 ```python
 from pathlib import Path
 import hashlib
 import json
+import os
+from tempfile import NamedTemporaryFile
 import numpy as np
 from examples.nextham_spectral_diagnostics import synthetic_case
 
@@ -90,13 +158,14 @@ with path.open("xb") as stream:
     np.savez(stream, H_ref=target, H_pred=predicted, S=overlap)
 metadata = dict(schema="nhg-kpair-v1", panel="synthetic", parent_id="p0",
                 frame_id="f0", split="val", model_id="fixture", seed_id="s0",
-                checkpoint_id="analytic", k_frac=[0., 0., 0.], occupied=n,
+                checkpoint_id="analytic", k_frac=[0, 0, 0], occupied=n,
                 unit="eV", spin_order=["up", "down"], phase="+2pi",
                 basis_id="two_orbital_v1",
                 npz_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
-pending = path.with_suffix(".pending")
-pending.write_text(json.dumps(metadata), encoding="utf-8")
-pending.replace(path.with_suffix(".json"))
+with NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8") as pending:
+    print(json.dumps(metadata, indent=2), file=pending)
+    pending.flush()
+    os.link(pending.name, path.with_suffix(".json"))
 ```
 
 For this fixture, S has diagonal 1 and off-diagonal 0.2. The two normalized
@@ -125,12 +194,18 @@ may individually be empty or full.
   default frontier shrinks for smaller systems.
 * Consecutive levels separated by at most 10⁻⁸ eV form one cluster.
   `spin_up_range` gives all allowed up counts. A crossing tie sets
-  `ambiguous` even if it is entirely within one spin. Use only definite
-  observations for event counts. A nonunique reference projector suppresses
+  `ambiguous` even if it is entirely within one spin. `count_certain`
+  tests whether the interval is a singleton. `projector_unique` requires
+  a unique occupied subspace. A nonunique reference projector suppresses
   P/Q interventions, profiles and leakage. A nonunique predicted projector
-  suppresses its leakage and occupation events. Null results have **no**
-  denominator. A sorted spacing remains defined. If the reference count
-  itself is not unique, the signed margin is also null.
+  suppresses leakage. The sorted spacing remains defined.
+* `definite_count_conflict` is true for disjoint intervals. `wrong_up`
+  is true for disjoint intervals, false for identical singletons, and
+  null for other overlaps. `negative_margin` follows the sign whenever
+  reference counts are unique, independently of either projector. For
+  the original event denominators use `historical_wrong_up` and
+  `historical_negative_margin`. Both are null for a tied filling on
+  either side. Exclude unknowns when counting events.
 
 ### Full-space blocks and state identity
 
@@ -164,15 +239,58 @@ term from ΔH in real space before summing images. Use zero-image onsite,
 other images below 4 Å, and all remaining images, respectively. The three
 matrices must sum to ΔH(k). Missing optional inputs produce null fields.
 
+### Independent event labels
+
+`events.projected_risk` tests b−a ≤ 0. `events.leakage_event` tests at
+least 0.5 state equivalents of actual D0 leakage. The latter is an
+illustrative screen. Each label is null when its own measurement is
+unavailable. They coincided on the original nine synthetic cases.
+
+| Case | b−a (eV) | Leakage (states) | Risk | Leakage event |
+|---|---:|---:|---|---|
+| `strong-pq` | +2 | 0.5527864045 | false | true |
+| `inverted-qq` | −1 | 0.1203716988 | true | false |
+
+Strong mixing can transfer weight without a projected inversion.
+Coupling can also repel a low Q direction without transferring half a
+state. Run `python -m examples.nextham_spectral_diagnostics_controls` to
+see the two confusion tables for the original nine and extended eleven
+cases. Each table counts TP, FN, FP and TN separately. The reference-free
+pair test flags a normalized two-PAO overlap eigenvalue ratio ≤ 10⁻³.
+The minimum-mode test checks whether the lowest S cluster at relative
+s ≤ 10⁻³ has a predicted Rayleigh energy below the Nth diagonal H/S
+quotient. The label-dependent narrow test flags b8−a8 ≤ 0. These are
+synthetic failure cases. None establishes generalization.
+
 ### Conditioning and numerical acceptance
 
 In the eigenbasis of S = V diag(s) V†, let F be V†ΔH V divided entrywise
 by √(sᵢsⱼ). `overlap` reports the unscaled and scaled Frobenius norms
 over both spins and LL, LR+RL, RR shares of each squared norm. Shares and
 amplification are null for zero error. Select L by s/s_max ≤ 10⁻⁴, 10⁻³
-or 10⁻² (`s4`, `s3`, `s2`). Complete adjacent ratio ties within 10⁻¹².
-The same-rank high tail may grow to complete a cluster. Both ranks and
-their difference are recorded.
+or 10⁻² (`s4`, `s3`, `s2`). The original comparison is `raw_rank`.
+`distance_to_threshold` is the smallest absolute distance in s/s_max.
+Include the cutoff in the adjacent-tie rule (10⁻¹² in these ratios).
+If a ratio touches it, include the entire connected `boundary_cluster`
+even when the exact comparison returned zero directions. The cluster
+records one-based inclusive bounds and its range of ratios.
+
+The main `rank` includes the boundary cluster. For a borderline result
+`excluded` repeats the calculation without the cluster. Both selections
+have their own high-tail control, expanded through ties. Read `high_rank`,
+`rank_difference` and `rank_mismatch` for each. In each case `rows` maps
+mask names to entries in the report. Exclusion names end in `_exclude`,
+including the primary shifted controls. `rank_sensitive` signals
+alternative selections. `outcome_sensitive` compares g and m within
+10⁻⁷ eV, count intervals and ambiguity exactly, and available leakage
+within 10⁻⁸ states. `sensitive_rows` lists the affected masks. Without
+a boundary alternative, outcome sensitivity is null.
+
+For S = diag(0.001, 1), reference up (10, −2), down (3, −1) eV and
+predicted up (−1.1, −2), fill N = 2. Construct H by multiplying each
+level by its overlap eigenvalue. D0 has g = 0.1 eV. Removing errors
+touching the borderline direction gives 4 eV with inclusion and
+0.1 eV with exclusion, independently of a simultaneous basis rotation.
 
 Keep the entire transformed reference. With R = I−L, `remove` adds RFR,
 `touch` adds F−RFR, and `s3_high` uses the high tail in place of L.

@@ -10,6 +10,17 @@ import torch
 
 def synthetic_case(name):
     """Return (target, prediction, physical overlap, joint filling) in eV."""
+    if name == "strong-pq":
+        target = np.stack([np.diag([-1., 1.])] * 2)
+        prediction = target.copy()
+        prediction[:, 0, 1] = prediction[:, 1, 0] = 2.
+        return target, prediction, np.eye(2), 2
+    if name == "inverted-qq":
+        target = np.stack([np.diag([-10., -2., 1.]), np.diag([10., 11., 12.])])
+        prediction = target.copy()
+        prediction[0, 2, 2] = -3.
+        prediction[0, 0, 2] = prediction[0, 2, 0] = 3.
+        return target, prediction, np.eye(3), 2
     if name == "fixture":
         s = np.array([[1., .2], [.2, 1.]])
         energies = np.array([[-2., 1.], [-1., 2.]])
@@ -34,24 +45,44 @@ def synthetic_case(name):
 
 
 def main(argv=None):
-    from hamgnn.models.nextham.spectral_diagnostics import diagnose, load_kpair
+    from hamgnn.models.nextham.spectral_diagnostics import diagnose, load_kpair, load_scored_kpair
 
     parser = argparse.ArgumentParser(description=__doc__)
     inputs = parser.add_mutually_exclusive_group()
-    inputs.add_argument("--case", choices=["fixture", "plus", "minus", "high"], default="minus")
+    inputs.add_argument("--case", default="minus",
+                        choices=["fixture", "plus", "minus", "high", "strong-pq", "inverted-qq"])
     inputs.add_argument("--kpair", type=Path, help="path to the published nhg-kpair-v1 JSON")
+    trust = parser.add_mutually_exclusive_group()
+    trust.add_argument("--expected-record-sha256", help="independent digest for this exact score point")
+    trust.add_argument("--score-receipt", type=Path, help="separately frozen B frames.jsonl")
+    parser.add_argument("--receipt-sha256", help="independently pinned digest of the score file")
+    parser.add_argument("--intent", type=Path, help="independent JSON sample and operand identity")
     parser.add_argument("--device", choices=["cpu", "cuda"], default="cpu")
     parser.add_argument("--output", type=Path, help="new JSON file (stdout by default)")
     args = parser.parse_args(argv)
+    selection = (args.score_receipt, args.receipt_sha256, args.intent)
+    if any(x is not None for x in selection) and any(x is None for x in selection):
+        parser.error("use --score-receipt, --receipt-sha256 and --intent together")
     if args.kpair is None:
+        if args.expected_record_sha256 is not None or args.score_receipt is not None:
+            parser.error("verification requires --kpair")
+        verification = dict(verified=False, status="synthetic")
         target, prediction, overlap, n = synthetic_case(args.case)
         identity = {"panel": "synthetic", "case": args.case}
     else:
-        identity, target, prediction, overlap = load_kpair(args.kpair)
+        if args.score_receipt is None:
+            pair = load_kpair(args.kpair, expected_record_sha256=args.expected_record_sha256)
+        else:
+            pair = load_scored_kpair(args.kpair, receipt=args.score_receipt,
+                                     receipt_sha256=args.receipt_sha256, intent=args.intent)
+        identity = pair.identity
+        target, prediction, overlap = pair[1:]
+        verification = dict(verified=pair.verified, status=pair.verification)
         n = identity["occupied"]
     matrices = [torch.as_tensor(x, device=args.device) for x in (target, prediction, overlap)]
     report = diagnose(*matrices, occupied=n)
-    result = json.dumps({"input": identity, "diagnostics": report}, indent=2, allow_nan=False)
+    result = json.dumps({"input": identity, "verification": verification, "diagnostics": report},
+                        indent=2, allow_nan=False)
     if args.output:
         with args.output.open("x", encoding="utf-8") as stream:
             print(result, file=stream)

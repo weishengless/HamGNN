@@ -11,14 +11,15 @@ import math
 import numpy as np
 import torch
 
-from .spectral_diagnostics_io import load_kpair
-from .spectral_diagnostics_metrics import Levels, TIE_EV, expand, overlap_ranks
+from .spectral_diagnostics_io import HERMITIAN_ATOL, load_kpair, load_scored_kpair
+from .spectral_diagnostics_metrics import Levels, TIE_EV, expand, overlap_ranks, rank_windows
 
-__all__ = ["SpectralReference", "diagnose", "load_kpair"]
+__all__ = ["SpectralReference", "diagnose", "load_kpair", "load_scored_kpair"]
 
 _NUM = 1.e-10
 _EV = 1.e-7
 _PROB = 1.e-8
+_LEAK_EVENT = .5
 _CUTOFFS = (("s4", 1.e-4), ("s3", 1.e-3), ("s2", 1.e-2))
 _ORBITALS = ("Cr-d", "Cr-f", "O-p", "Cl-p", "other")
 
@@ -56,7 +57,7 @@ class _Checks(dict):
             raise ValueError(f"{name} must be float64 or complex128 with shape {shape}")
         if not torch.isfinite(x).all():
             raise ValueError(f"{name} must be finite")
-        self.check(name + "_non_hermiticity", _peak(x - x.mH))
+        self.check(name + "_non_hermiticity", _peak(x - x.mH), HERMITIAN_ATOL)
         return x.to(torch.complex128)
 
     def eigenpairs(self, name, h, e, u, s=None):
@@ -125,6 +126,18 @@ def _leakage(checks, overlap, ref, pred, tags=None):
                 spin_forced=forced, excess=total - forced, p_mass=sum(kept),
                 selected_q=sum(selected) if selected else None,
                 selected_q_by_spin=selected or None)
+
+
+def _sensitive(a, b):
+    """Whether alternative masks give distinct local outcomes at audit precision."""
+    if a["spin_up_range"] != b["spin_up_range"] or a["ambiguous"] != b["ambiguous"]:
+        return True
+    for key in ("gap_ev", "margin_ev"):
+        if a[key] is not None and abs(a[key] - b[key]) > _EV:
+            return True
+    if a["leakage"] is not None:
+        return abs(a["leakage"]["states"] - b["leakage"]["states"]) > _PROB
+    return False
 
 
 def _shares(matrix, n, checks):
@@ -211,19 +224,7 @@ class SpectralReference:
             raise ValueError("S must be a nonempty square matrix")
         d = self.dim = len(s)
         n = occupied
-        if type(n) is not int or not 0 < n < 2 * d:
-            raise ValueError("occupied must be between 1 and 2*D-1 for a spacing")
-        if window is None:
-            window = (max(1, n - 10), min(2 * d, n + 10))
-        if (not isinstance(window, (list, tuple)) or len(window) != 2
-                or any(type(i) is not int for i in window)
-                or not 1 <= window[0] <= n < window[1] <= 2 * d):
-            raise ValueError("window must be a one-based rank interval covering N and N+1")
-        self.window = (window[0] - 1, window[1])
-        if frontier is None:
-            frontier = min(n, 2 * d - n, 8)
-        if type(frontier) is not int or not 1 <= frontier <= min(n, 2 * d - n):
-            raise ValueError("frontier must fit both sides of the filling")
+        self.window, frontier_ranks = rank_windows(d, n, window, frontier)
         self.groups = None
         if orbital_groups is not None:
             labels = np.asarray(orbital_groups)
@@ -241,7 +242,7 @@ class SpectralReference:
         self.su = self.S @ self.u
         self.ref = Levels(_array(self.e), n)
         self.shift_ranks = expand(self.ref.joint, *self.window)
-        self.frontier = expand(self.ref.joint, n - frontier, n + frontier)
+        self.frontier = expand(self.ref.joint, *frontier_ranks)
         a, b = self.frontier
         i, j = self.ref.up_to(a), self.ref.up_to(b)
         self.spans = (slice(i, j), slice(a - i, b - j))
@@ -436,6 +437,28 @@ class SpectralReference:
                 raise ValueError(f"D3 changed up count from {self.ref.up} to {levels.up}")
         return edges
 
+    def _d5_rows(self, key, ranks, f, shift, rows, checks, *, exclude=False):
+        """One low selection and its own high-tail control, including trivial ranks."""
+        n = ranks["rank"]
+        names = {}
+        high_control = key == "s3" or self.ranks[key]["rank_sensitive"]
+        for centered in ((False, True) if key == "s3" else (False,)):
+            c = shift if centered else 0.
+            adjusted = _with_diagonal(f, -c)
+            for form in (("remove", "touch", "high") if high_control else ("remove", "touch")):
+                variant = form + ("_c" if centered else "")
+                name = key + "_" + variant + ("_exclude" if exclude else "")
+                names[variant] = name
+                keep = slice(0, self.dim - ranks["high_rank"]) if form == "high" else slice(n, None)
+                rr = torch.zeros_like(f)
+                rr[:, keep, keep] = adjusted[:, keep, keep]
+                hybrid = _with_diagonal(adjusted - rr if form == "touch" else rr, c)
+                operator = self.h0 + hybrid
+                e, z = checks.solve(name, operator)
+                self._physical_check(name, operator, e, z, checks, lowdin=True)
+                _, rows[name] = self._row(e, self.rotation.mH @ z, checks)
+        return names
+
     def _overlap_controls(self, pred, delta, x, shift, direct, d0, rows, checks):
         raw = _project(delta, self.v)
         f = raw / self.root[:, None] / self.root[None, :]
@@ -451,22 +474,22 @@ class SpectralReference:
         result = dict(raw_frobenius_ev=raw_norm, lowdin_frobenius_ev=norm,
                       amplification=norm / raw_norm if raw_norm else None, cutoffs={})
         for key, ranks in self.ranks.items():
-            n = ranks["rank"]
-            result["cutoffs"][key] = dict(**ranks, raw=_shares(raw, n, checks),
-                                          lowdin=_shares(f, n, checks))
-            for centered in ((False, True) if key == "s3" else (False,)):
-                c = shift if centered else 0.
-                adjusted = _with_diagonal(f, -c)
-                for form in (("remove", "touch", "high") if key == "s3" else ("remove", "touch")):
-                    name = key + "_" + form + ("_c" if centered else "")
-                    keep = slice(0, self.dim - ranks["high_rank"]) if form == "high" else slice(n, None)
-                    rr = torch.zeros_like(f)
-                    rr[:, keep, keep] = adjusted[:, keep, keep]
-                    hybrid = _with_diagonal(adjusted - rr if form == "touch" else rr, c)
-                    operator = self.h0 + hybrid
-                    e, z = checks.solve(name, operator)
-                    self._physical_check(name, operator, e, z, checks, lowdin=True)
-                    _, rows[name] = self._row(e, self.rotation.mH @ z, checks)
+            info = deepcopy(ranks)
+            result["cutoffs"][key] = info
+            info.update(raw=_shares(raw, info["rank"], checks),
+                        lowdin=_shares(f, info["rank"], checks),
+                        rows=self._d5_rows(key, info, f, shift, rows, checks),
+                        outcome_sensitive=None)
+            alt = info["excluded"]
+            if alt is not None:
+                alt.update(raw=_shares(raw, alt["rank"], checks),
+                           lowdin=_shares(f, alt["rank"], checks),
+                           rows=self._d5_rows(key, alt, f, shift, rows, checks, exclude=True))
+                info["sensitive_rows"] = [
+                    form for form, name in info["rows"].items()
+                    if _sensitive(rows[name], rows[alt["rows"][form]])
+                ]
+                info["outcome_sensitive"] = bool(info["sensitive_rows"])
         return result
 
     @torch.no_grad()
@@ -508,7 +531,12 @@ class SpectralReference:
         conditioning.update(minimum=float(self.s[0]), maximum=float(self.s[-1]),
                             condition_number=float(self.s[-1] / self.s[0]))
         window = slice(*self.window)
-        return dict(dimension=self.dim, occupied=self.ref.n, unit="eV",
+        # Projected inversion and actual occupied Q mass are different events.
+        events = dict(projected_risk=None if edges is None else edges["separation_ev"] <= 0.,
+                      leakage_threshold_states=_LEAK_EVENT,
+                      leakage_event=None if row["leakage"] is None
+                      else row["leakage"]["states"] >= _LEAK_EVENT)
+        return dict(events=events, dimension=self.dim, occupied=self.ref.n, unit="eV",
                     rms_ev=float(delta.abs().square().mean().sqrt()),
                     reference_levels_ev=self.ref.joint[window].tolist(),
                     predicted_levels_ev=direct.joint[window].tolist(),
