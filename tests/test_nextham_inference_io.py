@@ -115,3 +115,16 @@ def test_manifest_association_and_sidecar_tampering(tmp_path):
     path.write_text(json.dumps(dict(data, unit="eV")))
     with pytest.raises(ValueError, match="SHA-256"):
         read_prediction(path)
+
+
+def test_incomplete_native_provenance_cannot_impersonate_r2(tmp_path):
+    from hamgnn.models.nextham.prediction_io import write_prediction
+
+    g = synthetic_graph()
+    h = torch.cat((g.Hon, g.Hoff))
+    execution = dict(grouped=False, orbital_maps=False, chunk_size=4, retain_activations=False,
+                     amp=False, tf32=False, device="cpu", dtype="torch.float32")
+    with pytest.raises(ValueError, match="provenance"):
+        write_prediction(tmp_path / "invalid.json", g, h, frame=FRAME,
+                         provenance=dict(R2, execution=execution, coefficient_ev=0.,
+                                         model_semantics="unverified"))

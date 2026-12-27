@@ -136,7 +136,10 @@ class NextHAMPredictor:
         self._width = nao_max
         self._checkpoint = dict(checkpoint_id=digest, seed_id=str(seed),
                                 coefficient_ev=weights[_REFERENCE]["coefficient"],
-                                model_semantics=MODEL_SEMANTICS)
+                                model_semantics=MODEL_SEMANTICS, exchange_mode="periodic",
+                                reference_mode=weights[_REFERENCE]["mode"],
+                                cutoff_bohr=cfg["cutoff"], width_bohr=cfg["width"],
+                                saturation=self._saturation)
 
     def _restore(self, width):
         # Rebuild nonpersistent e3nn transforms in the original precision.
@@ -233,6 +236,8 @@ def load_nextham_checkpoint(path, device="cpu"):
         state = torch.load(stream, map_location="cpu", weights_only=True)
     meta = state.get("meta") if isinstance(state, dict) else None
     cfg = _forward_config(meta)
+    if state.keys() - {"meta", "model", "execution", "origin", "optimizer", "epoch", "calibration"}:
+        raise ValueError("unknown v2 state fields")
     weights = state.get("model")
     dtype = _check_weights(weights, cfg)
     actual = state.get("execution")

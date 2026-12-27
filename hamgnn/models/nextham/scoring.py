@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Compare a completed physical-H prediction with independent OpenMX labels."""
+from collections import Counter
 import math
 from pathlib import Path
 
@@ -182,32 +183,49 @@ def score_prediction(path, labels, *, frame, source=None, occupied=None, kpoints
                 matrix=matrix, spectrum=spectrum)
 
 
+_AVERAGED = ("mean_error_ev", "mae_ev", "rmse_ev", "max_abs_ev", "p95_abs_ev")
+
+
 def _mean_metrics(records):
-    keys = ("mean_error_ev", "mae_ev", "rmse_ev", "max_abs_ev", "p95_abs_ev")
-    return {k: math.fsum(r[k] for r in records) / len(records) if records else None for k in keys}
+    return {k: math.fsum(r[k] for r in records) / len(records) if records else None
+            for k in _AVERAGED}
 
 
-def _aggregate_channel(rows, region, channel):
-    groups = {}
-    records = []
-    for row in rows:
-        entry = row["matrix"][region][channel]
-        if entry["count"]:
-            records.append(entry)
-            parents = groups.setdefault(row["seed_id"], {})
-            parents.setdefault(row["parent_id"], []).append(entry)
-    seeds = [_mean_metrics([_mean_metrics(frames) for frames in parents.values()])
-             for parents in groups.values()]
-    # Only additive quantities and max pool exactly without the original samples.
-    pooled = _moments(sum(r["count"] for r in records),
-                      math.fsum(r["signed_sum_ev"] for r in records),
-                      math.fsum(r["abs_sum_ev"] for r in records),
-                      math.fsum(r["squared_sum_ev2"] for r in records),
-                      max((r["max_abs_ev"] for r in records), default=None))
-    return dict(contributing_frames=len(records), contributing_seeds=len(groups),
-                parents_per_seed={seed: len(parents) for seed, parents in groups.items()},
-                pooled=pooled, equal_frame=_mean_metrics(records),
-                equal_parent_seed=_mean_metrics(seeds))
+class _ChannelSummary:
+    """Keep additive totals and parent sums, never past score records."""
+
+    def __init__(self):
+        self.total = Counter()
+        self.maximum = None
+        self.parents = {}
+
+    def add(self, entry, seed, parent):
+        if not entry["count"]:
+            return
+        for k in ("count", "signed_sum_ev", "abs_sum_ev", "squared_sum_ev2"):
+            self.total[k] += entry[k]
+        self.maximum = max(self.maximum or 0., entry["max_abs_ev"])
+        sums = self.parents.setdefault(seed, {}).setdefault(parent, Counter())
+        sums["frames"] += 1
+        for k in _AVERAGED:
+            sums[k] += entry[k]
+
+    def summary(self):
+        total = self.total
+        pooled = _moments(total["count"], total["signed_sum_ev"], total["abs_sum_ev"],
+                          total["squared_sum_ev2"], self.maximum)
+        frames, seeds = Counter(), []
+        for parents in self.parents.values():
+            means = []
+            for sums in parents.values():
+                frames.update(sums)
+                means.append({k: sums[k] / sums["frames"] for k in _AVERAGED})
+            seeds.append(_mean_metrics(means))
+        count = frames["frames"]
+        return dict(contributing_frames=count, contributing_seeds=len(seeds),
+                    parents_per_seed={seed: len(group) for seed, group in self.parents.items()},
+                    pooled=pooled, equal_frame={k: frames[k] / count if count else None for k in _AVERAGED},
+                    equal_parent_seed=_mean_metrics(seeds))
 
 
 def aggregate_scores(rows):
@@ -217,28 +235,37 @@ def aggregate_scores(rows):
     equal weight. Finally average the seed means. Empty groups have no vote.
     """
     fields = ("dataset_id", "panel", "split", "exposure", "model_id")
-    groups, frames, checkpoints, seen = {}, {}, {}, set()
+    groups, frames, seen = {}, {}, set()
     for row in rows:
         if row["schema"] != "nhg-score-v1":
             raise ValueError("expected a frame score")
         key = tuple(row[k] for k in fields)
         frame = (row["dataset_id"], row["frame_id"])
-        identity = (row["panel"], row["parent_id"], row["split"], row["exposure"], row["basis_id"])
+        identity = (row["panel"], row["parent_id"], row["split"], row["exposure"],
+                    row["basis_id"], row["label_sha256"])
         if frames.setdefault(frame, identity) != identity:
             raise ValueError("inconsistent identity for the same frame")
-        run = (row["dataset_id"], row["model_id"], row["seed_id"])
-        if checkpoints.setdefault(run, row["checkpoint_id"]) != row["checkpoint_id"]:
-            raise ValueError("cannot pool multiple checkpoints of one model and seed")
-        if (run, frame) in seen:
+        seed = row["seed_id"]
+        sample = (frame, row["model_id"], seed)
+        if sample in seen:
             raise ValueError("duplicate frame score")
-        seen.add((run, frame))
-        groups.setdefault(key, []).append(row)
+        seen.add(sample)
+        if key not in groups:
+            matrix = {region: {ch: _ChannelSummary() for ch in channels}
+                      for region, channels in row["matrix"].items()}
+            groups[key] = dict(zip(fields, key), frames=0, matrix=matrix, checkpoints={})
+        group = groups[key]
+        if group["checkpoints"].setdefault(seed, row["checkpoint_id"]) != row["checkpoint_id"]:
+            raise ValueError("cannot pool multiple checkpoints of one model and seed")
+        group["frames"] += 1
+        for region, channels in group["matrix"].items():
+            for ch, accumulator in channels.items():
+                accumulator.add(row["matrix"][region][ch], seed, row["parent_id"])
     result = []
-    for key, rows in sorted(groups.items()):
-        matrix = {region: {ch: _aggregate_channel(rows, region, ch) for ch in channels}
-                  for region, channels in rows[0]["matrix"].items()}
-        result.append(dict(zip(fields, key), frames=len(rows), matrix=matrix,
-                           checkpoints={r["seed_id"]: r["checkpoint_id"] for r in rows}))
+    for key, group in sorted(groups.items()):
+        matrix = {region: {ch: acc.summary() for ch, acc in channels.items()}
+                  for region, channels in group["matrix"].items()}
+        result.append(dict(group, matrix=matrix))
     return result
 
 

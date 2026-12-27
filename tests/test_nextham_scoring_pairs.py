@@ -51,3 +51,25 @@ def test_label_change_is_not_a_model_difference(tmp_path):
         rows.append(score_prediction(path, g, frame=FRAME))
     with pytest.raises(ValueError, match="label"):
         pair_scores(rows)
+
+
+def test_summary_can_consume_a_reused_stream_buffer(tmp_path):
+    from hamgnn.models.nextham.scoring import aggregate_scores
+
+    def reports():
+        buffer = {}
+        g = dimer()
+        g.Hon.zero_()
+        for number in (1, 3):
+            frame = dict(FRAME, frame_id=f"f{number}")
+            p = tmp_path / f"{number}.json"
+            store(p, g, g.Hon + number, unit="eV", frame=frame)
+            buffer.clear()
+            buffer.update(score_prediction(p, g, frame=frame))
+            yield buffer
+
+    summary, = aggregate_scores(reports())
+    entry = summary["matrix"]["onsite"]["both"]
+    assert entry["pooled"]["mae_ev"] == entry["equal_frame"]["mae_ev"] == 2.
+    assert entry["pooled"]["rmse_ev"] == pytest.approx(5**.5)
+    assert entry["equal_parent_seed"]["rmse_ev"] == 2.

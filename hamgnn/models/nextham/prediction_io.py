@@ -153,6 +153,20 @@ def _checked_mask(data, h, unit):
 
 
 def _native_fields(source):
+    from .model_config import MODEL_SEMANTICS
+
+    ids = source_fields(source)
+    if (not re.fullmatch(r"nextham[1-9][0-9]*", ids["model_id"])
+            or not re.fullmatch(r"[0-9a-f]{64}", ids["checkpoint_id"])
+            or not ids["seed_id"].isdecimal()
+            or source.get("model_semantics") != MODEL_SEMANTICS
+            or source.get("exchange_mode") != "periodic"
+            or source.get("reference_mode") not in ("fixed", "fit")):
+        raise ValueError("invalid native prediction provenance")
+    scales = {k: source.get(k) for k in ("cutoff_bohr", "width_bohr", "saturation")}
+    if (any(type(v) not in (int, float) or not 0 < v < math.inf for v in scales.values())
+            or scales["width_bohr"] > scales["cutoff_bohr"]):
+        raise ValueError("invalid forward scales")
     execution = source.get("execution")
     if (not isinstance(execution, dict)
             or any(execution.get(k) is not False for k in
@@ -168,7 +182,8 @@ def _native_fields(source):
         raise ValueError("missing reference coefficient")
     fields = ("grouped", "orbital_maps", "amp", "tf32", "retain_activations",
               "dtype", "device", "chunk_size")
-    return dict(model_semantics=source["model_semantics"], coefficient_ev=c,
+    return dict(model_semantics=MODEL_SEMANTICS, coefficient_ev=c, **scales,
+                reference_mode=source["reference_mode"], exchange_mode="periodic",
                 execution={k: execution[k] for k in fields})
 
 

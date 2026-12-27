@@ -194,3 +194,57 @@ def test_check_complete_tensor_layout_before_forward(run, tmp_path):
     torch.save(state, path)
     with pytest.raises(ValueError, match="weight keys|shape"):
         load_nextham_checkpoint(path).predict(geometry(), signed_moments=MOMENTS)
+
+
+def test_unused_trailing_shells_do_not_determine_width_or_precision(tmp_path):
+    # Both species use 13 slots within a 26-slot model. The highest active
+    # index plus one (14) is itself a legal, but different, OpenMX layout.
+    graph = synthetic_graph()
+    graph.z = torch.tensor([8, 17])
+    graph.reference_orbitals[:, 2] = False
+    graph.reference_orbitals[:, 14:] = False
+    np.savez(tmp_path / "graphs.npz", graph={0: graph, 1: graph.clone()})
+    np.savez(tmp_path / "split.npz", train_idx=[0], val_idx=[1])
+    np.save(tmp_path / "r.npy", [7., 8.])
+    cfg = train.Config(tmp_path / "graphs.npz", tmp_path / "split.npz", tmp_path / "r.npy",
+                       16., 1., coefficient_ev=-.98765432101234,
+                       model=dict(num_layers=1, num_heads=1, lmax=1, num_radial=4, radial_hidden=4))
+    checkpoint = tmp_path / "double.pt"
+    data, meta = train._data_and_meta(cfg)
+    previous = torch.get_default_dtype()
+    with torch.random.fork_rng(devices=[]), torch.jit.optimized_execution(False):
+        try:
+            torch.set_default_dtype(torch.float64)
+            model = train.make_model(data, cfg).eval()
+            train._save(checkpoint, meta=meta, epoch=0, model=model.state_dict())
+            item = data.prepare(1)
+            with torch.no_grad():
+                expected = train.loss_components(model, item, cfg)[0]
+        finally:
+            torch.set_default_dtype(previous)
+        predictor = load_nextham_checkpoint(checkpoint)
+        truncated = graph.clone()
+        truncated.reference_orbitals = truncated.reference_orbitals[:, :14]
+        with pytest.raises(ValueError, match="reference|shape|weight keys"):
+            predictor.predict(truncated, signed_moments=item.moments)
+        actual = predictor.predict(graph, signed_moments=item.moments)
+        assert actual.dtype == expected.dtype == torch.float64 and torch.equal(actual, expected)
+        assert predictor.provenance["coefficient_ev"] == cfg.coefficient_ev
+        assert torch.get_default_dtype() == previous
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_cuda_native_prediction_under_outer_autocast(run):
+    path = run[0]
+    # Compare the same CUDA execution through ambient AMP and plain evaluation.
+    gpu = load_nextham_checkpoint(path, device="cuda")
+    graph = geometry()
+    precision = torch.get_float32_matmul_precision()
+    with torch.autocast("cuda", dtype=torch.float16):
+        actual = gpu.predict(graph, signed_moments=MOMENTS)
+    native = gpu.predict(graph, signed_moments=MOMENTS)
+    assert torch.get_float32_matmul_precision() == precision
+    assert actual.is_cuda and actual.dtype == torch.float32
+    torch.testing.assert_close(actual, native, atol=5e-5, rtol=0.)
+    assert gpu.provenance["execution"]["amp"] is False
+    assert gpu.provenance["execution"]["tf32"] is False
