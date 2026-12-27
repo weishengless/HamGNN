@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 from contextlib import nullcontext
+from copy import copy
 import json
 import math
 import os
@@ -13,6 +14,7 @@ from typing import Optional
 
 import torch
 import yaml
+from e3nn import o3
 
 from hamgnn.models.continuous_collinear import continuous_collinear
 from hamgnn.models.hamgnn_output import HamGNNPlusPlusOut
@@ -33,6 +35,39 @@ _MODEL_SEMANTICS = "periodic-collinear-v2/smooth-nonscalar-rms-eps1e-5"
 def _valid_kpoint(k):
     return (isinstance(k, (list, tuple)) and len(k) == 3
             and all(type(x) in (int, float) and math.isfinite(x) for x in k))
+
+
+def _model_config(model):
+    """Encode ordered hidden irreps as YAML-safe pairs without simplifying them."""
+    if "irreps_hidden" not in model:
+        return model
+    value = model["irreps_hidden"]
+    try:
+        if isinstance(value, (str, o3.Irrep)):
+            irreps = o3.Irreps(value)
+        elif isinstance(value, (list, tuple)):  # includes o3.Irreps
+            terms = []
+            for term in value:
+                if isinstance(term, (str, o3.Irrep)):
+                    term = (1, term)
+                if not isinstance(term, (list, tuple)):
+                    raise ValueError
+                mul, ir = term
+                # e3nn 0.5 expects a tuple for (degree, parity), even in YAML.
+                terms.append((mul, tuple(ir) if isinstance(ir, list) else ir))
+            irreps = o3.Irreps(terms)
+        else:
+            raise ValueError
+    except (AssertionError, TypeError, ValueError) as exc:
+        raise ValueError("invalid model.irreps_hidden") from exc
+    # bool is an int subclass and compares equal to 0 or 1 in metadata.
+    if not irreps.count("0e") or any(
+            type(m) is not int or m < 0 or type(ir.l) is not int or ir.l < 0
+            or type(ir.p) is not int or ir.p not in (-1, 1) for m, ir in irreps):
+        raise ValueError("invalid model.irreps_hidden")
+    if isinstance(value, str):
+        return model
+    return dict(model, irreps_hidden=[[m, str(ir)] for m, ir in irreps])
 
 
 @dataclass
@@ -90,6 +125,7 @@ class Config:
                 not isinstance(self.train_kpoints, list) or not self.train_kpoints
                 or not all(_valid_kpoint(k) for k in self.train_kpoints)):
             raise ValueError("train_kpoints must be a nonempty list of fractional k points")
+        self.model = _model_config(self.model)
         self.kpoint = list(self.kpoint)
         if self.train_kpoints is not None:
             self.train_kpoints = [list(point) for point in self.train_kpoints]
@@ -107,7 +143,7 @@ class Config:
 
 def make_model(data, cfg):
     rep = NextHAMRepresentation(cutoff=cfg.cutoff, nao_max=data.nao_max,
-                                basis_def=data.basis_def, **cfg.model)
+                                basis_def=data.basis_def, **_model_config(cfg.model))
     reference = dict(basis_overrides=data.basis_def, unit="eV", residual_unit="eV",
                      taper=dict(width=cfg.width, radii=data.radii))
     if cfg.coefficient_ev is not None:
@@ -385,6 +421,10 @@ def _save_epoch(path, *, meta, epoch, model, optimizer, origin, execution, calib
 
 
 def _config_dict(cfg):
+    # Python callers can set cfg.model after construction. Convert before
+    # asdict tries to reconstruct e3nn's tuple subclasses.
+    cfg = copy(cfg)
+    cfg.model = _model_config(cfg.model)
     config = asdict(cfg)
     if cfg.train_kpoints is None:
         del config["train_kpoints"]  # preserve the stage 3 checkpoint schema
@@ -423,7 +463,7 @@ def _load(path, meta, *, initialize=False, migrate_v1=False):
         if not isinstance(config, dict) or config.keys() != meta["config"].keys():
             raise ValueError("checkpoint configuration mismatch")
         # Check the original key set before constructing Config so defaults
-        # cannot fill in missing fields. Only k-point tuples become lists.
+        # cannot fill in missing fields. Normalize k points and hidden irreps.
         normalized = _config_dict(Config(**config))
         if initialize:
             # Only an ordinary fresh optimizer can change the loss weights.

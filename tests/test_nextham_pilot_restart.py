@@ -123,10 +123,81 @@ def test_both_arms_fall_back_before_calibration(source_run, tmp_path, monkeypatc
     assert not model[0].blocks[0].grouped and not hasattr(model[1], "_orbital_maps")
 
 
+def test_maps_only_pilot_matches_native_from_calibration_to_both_files(
+        source_run, tmp_path, monkeypatch, capsys):
+    cfg, model, source = source_run
+    before = source.read_bytes()
+    native = dict(grouped=False, orbital_maps=False, retain_activations=False, chunk_size=4)
+    readout = train.continuous_collinear
+    calls = []
+
+    def check_readout(rep, head, *args, **kwargs):
+        assert not hasattr(head, "_orbital_maps")
+        assert all(not b.grouped and b.recompute and b.edge_chunk_size == 4 for b in rep.blocks)
+        calls.append(rep.training)
+        return readout(rep, head, *args, **kwargs)
+
+    monkeypatch.setattr(train, "continuous_collinear", check_readout)
+    control, guarded = tmp_path / "native", tmp_path / "guarded"
+    pilot.run_pilot(cfg, source, control, epochs=1)
+    expected_calls = calls.copy()
+    assert expected_calls[0] and not all(expected_calls)
+    calls.clear()
+    reference_rng = torch.get_rng_state()
+    capsys.readouterr()
+
+    # A previous low-level experiment can leave the output head mapped.
+    train.configure_execution(model, orbital_maps=True)
+    assert hasattr(model[1], "_orbital_maps")
+    pilot.run_pilot(cfg, source, guarded, epochs=1, orbital_maps=True)
+    assert calls == expected_calls and not hasattr(model[1], "_orbital_maps")
+    assert torch.equal(torch.get_rng_state(), reference_rng) and source.read_bytes() == before
+    rows = [json.loads(s) for s in capsys.readouterr().out.splitlines() if s.startswith("{")]
+    assert [r["event"] for r in rows[:2]] == ["pilot", "calibration"]
+    policy = rows[0]["execution"]
+    assert {k: policy[k] for k in native} == native
+    assert policy["requested"] == dict(native, orbital_maps=True)
+    assert "FP32" in policy["fallback_reason"] and "orbital" in policy["fallback_reason"]
+    for arm in ("matrix", "edges"):
+        assert (control / f"{arm}.yaml").read_bytes() == (guarded / f"{arm}.yaml").read_bytes()
+        a, b = [torch.load(d / f"{arm}.pt", weights_only=True) for d in (control, guarded)]
+        assert a["execution"] == native and b["execution"] == policy
+        for key in ("calibration", "origin", "meta", "epoch"):
+            assert a[key] == b[key]
+        torch.testing.assert_close(a["optimizer"], b["optimizer"], rtol=0, atol=0)
+        for key, t in a["model"].items():
+            other = b["model"][key]
+            assert torch.equal(t, other) if torch.is_tensor(t) else t == other
+
+
+def test_direct_calibration_rejects_active_maps_before_reading_data(source_run):
+    cfg, model, source = source_run
+    train.configure_execution(model, orbital_maps=True)
+    model.eval()
+    p = next(model.parameters())
+    p.grad = torch.ones_like(p)
+    saved, rng = source.read_bytes(), torch.get_rng_state()
+    param, grad = p.detach().clone(), p.grad.clone()
+    with pytest.raises(ValueError, match="unverified FP32"):
+        pilot._calibrate(model, None, cfg, "cpu", .05, .003)
+    assert not model.training and hasattr(model[1], "_orbital_maps")
+    assert torch.equal(p, param) and torch.equal(p.grad, grad)
+    assert source.read_bytes() == saved and torch.equal(torch.get_rng_state(), rng)
+
+
+@pytest.mark.parametrize("tuple_hidden", [False, True], ids=["default", "old_hidden_pairs"])
 def test_list_input_preserves_full_calibration_across_single_arm_restart(
-        source_run, tmp_path, monkeypatch):
-    cfg, _, source = source_run
+        source_run, tmp_path, monkeypatch, tuple_hidden):
+    cfg, model, source = source_run
     assert type(cfg.kpoint) is list
+    if tuple_hidden:
+        # A v2 checkpoint from before the YAML fix stores tuple pairs.
+        terms = [(m, str(ir)) for m, ir in model[0].irreps_node_features]
+        cfg.model["irreps_hidden"] = terms
+        _, meta = train._data_and_meta(cfg)
+        meta["config"]["model"]["irreps_hidden"] = terms
+        source = tmp_path / "old-pairs.pt"
+        train._save(source, meta=meta, epoch=0, model=model.state_dict())
     out = tmp_path / "paired"
     save = train._save
 

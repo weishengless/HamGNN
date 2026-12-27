@@ -376,8 +376,10 @@ the same execution options for both arms and disables TorchScript runtime
 optimization. With four training structures and `structures_per_step: 4`,
 six epochs give six updates per arm. Larger splits cost more. The same
 [FP32 restrictions](#compare-execution-policies) apply before calibration.
-If the pilot falls back, calibration and both arms use the same native
-policy throughout. The pilot event and both checkpoints record that choice.
+Even a request for just `--orbital-maps` in FP32 selects the native
+readout and attention before the first calibration batch. Calibration
+and both arms use that policy throughout. The pilot event and both
+checkpoints record the requested flags, actual policy and fallback reason.
 
 ### How calibration works
 
@@ -423,6 +425,14 @@ with ambiguous spin counts retains its count range and spacing, with null
 margin and edge RMSE. The standard trainer with positive `weights.edges`
 requires unambiguous targets wherever it evaluates the weighted objective.
 Keep this in mind when re-evaluating such splits.
+
+Python callers can supply `model.irreps_hidden` as an ordered sequence
+of e3nn terms. The checkpoint and YAML both use lists of
+`[multiplicity, irrep]` pairs, for example `[[32, "0e"], [24, "1o"]]`.
+When reading older checkpoints the trainer accepts equivalent tuple
+pairs. It preserves term order, multiplicity, degree and parity, including
+repeated or zero-multiplicity terms. String configurations retain their
+original spelling. No other model fields are normalized.
 
 The output directory contains `matrix.yaml`, `edges.yaml`, `matrix.pt`
 and `edges.pt`. Checkpoints use the trainer's format and save the latest
