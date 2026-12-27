@@ -314,6 +314,8 @@ def _load(path, meta, *, initialize=False, migrate_v1=False):
             expected = dict(meta, config=dict(meta["config"], weights=config["weights"]))
         if saved != expected:
             raise ValueError("checkpoint configuration, data, basis or split mismatch")
+        if initialize:
+            Config(**saved["config"])  # Even the source weights must be valid.
         if not migrate_v1:
             return state
 

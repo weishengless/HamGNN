@@ -146,3 +146,63 @@ def test_migration_starts_at_zero_and_keeps_only_weights_and_reference(tmp_path,
         train.run(cfg, dest, resume=True)
         assert torch.load(dest, weights_only=True)["origin"] == origin
         assert source.read_bytes() == before
+
+
+def test_init_from_only_changes_loss_weights(tmp_path, monkeypatch):
+    cfg = small_config(tmp_path, occupied=51)
+    source = tmp_path / "source.pt"
+    dest = tmp_path / "new.pt"
+    monkeypatch.setattr(train, "make_model", lambda *a: pytest.fail("past checkpoint guard"))
+    _, meta = train._data_and_meta(cfg)
+    changed = replace(cfg, weights={"edges": .001})
+    for saved, reason in (
+        (legacy_meta(cfg), "version 1"),
+        (dict(meta, version=99), "version 99"),
+        (dict(meta, model_semantics="incompatible"), "semantics"),
+        (dict(meta, config=dict(meta["config"], lr=.01)), "mismatch"),
+        (dict(meta, config=dict(meta["config"], weights={"unknown": 1.})), "weights"),
+    ):
+        torch.save(dict(meta=saved), source)
+        before = source.read_bytes()
+        with pytest.raises(ValueError, match=reason):
+            train.run(changed, dest, init_from=source)
+        assert source.read_bytes() == before and not dest.exists()
+    with pytest.raises(ValueError, match="choose one"):
+        train._load(source, meta, initialize=True, migrate_v1=True)
+
+
+def test_sampled_k_restart_matches_all_updates_and_validation(tmp_path, capsys):
+    cfg = small_config(tmp_path, occupied=51, kpoint=[.125, 0., 0.],
+                       train_kpoints=[[0., 0., 0.], [.25, 0., 0.], [.5, .25, 0.]],
+                       weights={"edges": .0001})
+    full, split = tmp_path / "full.pt", tmp_path / "split.pt"
+
+    def run(path, **mode):
+        train.run(cfg, path, **mode)
+        return [json.loads(line) for line in capsys.readouterr().out.splitlines()
+                if line.startswith("{")]
+
+    with torch.random.fork_rng(devices=[]), torch.jit.optimized_execution(False):
+        continuous = run(full)
+        first = run(split, stop_after=1)
+        second = run(split, resume=True)
+    assert second[0]["event"] == "setup" and second[0]["epoch"] == 1
+    assert first[0]["coefficient_ev"] == second[0]["coefficient_ev"]
+    assert continuous == first + second[1:]
+    samples = [e for e in continuous if e["event"] == "sample"]
+    assert len(samples) == 2
+    for row in samples:
+        rng = torch.Generator().manual_seed(cfg.seed + row["epoch"])
+        assert row["indices"] == [[2, 0][i] for i in torch.randperm(2, generator=rng)]
+        assert row["kpoint_indices"] == torch.randint(3, (2,), generator=rng).tolist()
+    assert [e["lr"] for e in continuous if e["event"] == "update"] == [cfg.lr_floor, cfg.lr]
+    fixed = [e for e in continuous if e["event"] == "spacing"]
+    assert [(e["epoch"], e["kpoint"]) for e in fixed] == [(i, cfg.kpoint) for i in range(3)]
+    left, right = [torch.load(path, weights_only=True) for path in (full, split)]
+    assert {s["step"].item() for s in right["optimizer"]["state"].values()} == {2}
+    for name, value in left["model"].items():
+        if isinstance(value, torch.Tensor):
+            assert torch.equal(value, right["model"][name]), name
+        else:
+            assert value == right["model"][name]
+    torch.testing.assert_close(left["optimizer"], right["optimizer"], rtol=0, atol=0)

@@ -194,7 +194,11 @@ In the predicted spectrum, consecutive same-spin levels within
 `degeneracy_tol` share the gradient equally. This symmetric choice at
 exact ties is a gradient approximation for near ties. The forward loss
 always uses the actual ranked energies. This objective cannot guarantee
-the correct band character or an indirect gap.
+the correct band character or an indirect gap. In the
+[nonorthogonal dimer regression](../tests/test_nextham_generalized_edges.py),
+exchanging two distant states leaves the spectrum, edge loss and frontier
+window unchanged but removes an entire state from the occupied subspace.
+A positive edge loss may also have a zero surrogate gradient at a tie.
 
 ## Compare runs starting from one checkpoint
 
@@ -216,11 +220,13 @@ done
 
 `--init-from` loads the model and reference coefficient, resets AdamW,
 and restarts the epoch counter, shuffle and learning-rate schedule. The
-source metadata must match except for the loss weights. The new checkpoint
+source must use the current format and model semantics. Its metadata
+must match except for valid loss weights. The new checkpoint
 records its origin. `--resume` restores the optimizer and requires the
-entire original configuration. To evaluate a stage 3 checkpoint, use its
-unmodified YAML, including the exact weights mapping. Adding even a zero
-weight changes that mapping.
+entire original configuration. To evaluate a current-format stage 3
+checkpoint use its unmodified YAML, including the exact weights mapping.
+Adding even a zero weight changes that mapping. Migrate a v1 source in
+a separate run with its original weights before changing the objective.
 
 `--profile` synchronizes the selected CUDA device at stage boundaries.
 The `timing` record reports cumulative seconds and call counts. Compare
