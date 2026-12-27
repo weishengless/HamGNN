@@ -3,7 +3,9 @@
 import torch
 from torch import Tensor
 
-from ..overlap_reference import _EV, _check_block_partitions, _graph_unit, _pairs, _tensor
+from ..overlap_reference import (
+    _EV, _HERMITIAN_ATOL_EV, _check_block_partitions, _graph_unit, _pairs, _tensor,
+)
 
 
 def _overlap(data, name, count, width):
@@ -17,11 +19,11 @@ def _overlap(data, name, count, width):
     return x
 
 
-def _average(pair, name):
+def _average(pair, name, *, atol=1.e-6):
     # Match the real-space reference checks before projecting roundoff away.
     # At Gamma, errors from two different images could otherwise cancel.
     a, b = pair.double().unbind(0)
-    if not torch.isfinite(a).all() or not torch.allclose(a, b, atol=1.e-6):
+    if not torch.isfinite(a).all() or not torch.allclose(a, b, atol=atol):
         raise ValueError(f"{name} must be finite and Hermitian on active orbitals")
     return (a + b) * .5
 
@@ -54,6 +56,8 @@ def assemble_k(data, h: Tensor, kpoint) -> tuple[Tensor, Tensor]:
         raise ValueError("expected nonempty boolean reference_orbitals per atom")
     _check_block_partitions(data)
     scale = _EV[_graph_unit(data)]
+    # Compare H in the input unit. Physical overlap is dimensionless.
+    h_atol = _HERMITIAN_ATOL_EV / scale
     src, dst, reverse = _pairs(data, n, allow_half=False)
     e, nao = len(src), valid.size(1)
     if (not isinstance(h, Tensor) or not h.is_floating_point()
@@ -94,7 +98,7 @@ def assemble_k(data, h: Tensor, kpoint) -> tuple[Tensor, Tensor]:
             row = chunk[row]
             pairs = torch.stack((row, inv[row]))
             slots = torch.stack((a * nao + b, b * nao + a))
-            x = _average(blocks[pairs, slots], "Hamiltonian").T * scale
+            x = _average(blocks[pairs, slots], "Hamiltonian", atol=h_atol).T * scale
             y = _average(overlap[pairs, slots], name)
             i, j = orbital[left[row], a], orbital[right[row], b]
             if phase_by_row is not None:
