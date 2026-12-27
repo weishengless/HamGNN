@@ -59,3 +59,43 @@ def test_tiny_block_does_not_relax_physical_input_checks(matrix):
     target[..., 0, 1] += 5e-10j
     with pytest.raises(ValueError, match="hermiticity"):
         diagnose(t, h, s, occupied=1)
+
+
+def test_complex_quadratic_form_near_zero_has_a_real_diagonal():
+    rng = np.random.default_rng(110)
+    for _ in range(11):
+        q = np.linalg.qr(rng.normal(size=(3, 3)))[0]
+    h = q @ np.stack([np.diag(np.arange(3.)), np.diag(np.arange(3.) + 1.1e-8)]) @ q.T
+    phase = np.diag([1., np.exp(.37j), 1.])
+    h = phase @ ((h + h.transpose(0, 2, 1)) * .5) @ phase.conj().T
+    h = (h + h.conj().transpose(0, 2, 1)) * .5
+    result = diagnose(h, h, np.eye(3), occupied=1)
+    assert result["rows"]["D0"]["gap_ev"] == pytest.approx(1.1e-8, abs=1e-14)
+    assert result["checks"]["restriction_non_hermiticity_ev"] <= 1e-10
+    assert result["checks"]["restriction_assembly_ev"] <= 1e-10
+
+
+def test_vanishing_two_dimensional_compression_with_nonzero_coupling():
+    rng = np.random.default_rng(8120892026)
+    q = np.linalg.qr(rng.normal(size=(4, 4)) + 1j * rng.normal(size=(4, 4)))[0]
+    values = np.stack([np.diag([-4., -2., 2., 4.]), np.diag([-3., -1., 1., 3.])])
+    t = q @ values @ q.conj().T
+    values[0, :2, :2] = 0.
+    values[0, :2, 2:] = values[0, 2:, :2] = np.eye(2)
+    h = q @ values @ q.conj().T
+    t = (t + t.conj().transpose(0, 2, 1)) / 2
+    h = (h + h.conj().transpose(0, 2, 1)) / 2
+    report = diagnose(t, h, np.eye(4), occupied=4)
+    assert abs(report["edges"]["a_ev"]) < 1e-13
+    expected = np.sort(np.linalg.eigvalsh(values), axis=None)
+    np.testing.assert_allclose(report["predicted_levels_ev"], expected, rtol=0., atol=1e-13)
+    assert report["checks"]["normalized_residual"] <= 1e-10
+
+
+def test_raw_projection_guard_precedes_hermitian_assembly():
+    from hamgnn.models.nextham.spectral_diagnostics import _hermitian_form
+
+    a = torch.eye(2, dtype=torch.complex128)
+    a[0, 1] += 5e-10j
+    with pytest.raises(ValueError, match="restriction_non_hermiticity_ev"):
+        _hermitian_form(a, _Checks())

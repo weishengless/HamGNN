@@ -375,7 +375,14 @@ the reference basis U and the full Löwdin basis W = V diag(s⁻¹ᐟ²).
 Solving from a sum of the reference and a nearly opposite error can
 destroy relative accuracy in a small spin block. Independently verify
 the additive identities against Λ + X and W†H_ref W + F in eV with
-10⁻⁷ eV absolute slack. D5 retains direct predicted entries where the
+10⁻⁷ eV absolute slack. Before restricting to P, Q or a frontier,
+check the raw projection and X for Hermiticity with the original 10⁻¹⁰
+limit. Evaluate restricted forms as ½(⟨u,Hv⟩ + ⟨Hu,v⟩). This gives
+real Rayleigh quotients and conjugate matrix elements even when the
+compression itself is nearly zero. The maxima before and during assembly
+are `restriction_non_hermiticity_ev` and `restriction_assembly_ev`.
+The direct full-space and original-pencil checks still use the unmodified
+operators. D5 retains direct predicted entries where the
 mask keeps the error and shifted reference entries elsewhere. The
 unshifted physical pencils are checked again after back-transformation.
 Their worst residual and orthogonality defects are reported separately

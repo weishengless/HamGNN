@@ -15,9 +15,9 @@ def filling_bracket(levels):
     """Inspect only links that can belong to the cluster spanning N and N+1."""
     low, high = TIE_EV - TIE_BAND_EV, TIE_EV + TIE_BAND_EV
     n = levels.n
-    first, stop = n - 1, n + 1
-    if levels.gap <= high:
-        first, stop = expand(levels.joint, first, stop, high)
+    # Include both edge clusters even when the cut itself stays open.
+    # Only the recomputed joint decisions can confer uncertainty.
+    first, stop = expand(levels.joint, n - 1, n + 1, high)
     gaps = np.diff(levels.joint[first:stop])
     links = [dict(lower_rank=first + i + 1, spacing_ev=float(g),
                   distance_to_tau_ev=float(g - TIE_EV)) for i, g in enumerate(gaps)]

@@ -287,3 +287,9 @@ def test_only_jointly_attainable_intermediate_range_is_accepted(tmp_path, propos
     assert [t["up"] for t in ref["transitions"]] == [[1, 2], [0, 2]]
     assert comp["status"] == status
     assert comp["checks"]["reference_up"]["status"] == status
+
+def test_edge_cluster_not_spanning_filling_does_not_change_decisions(tmp_path):
+    t = _diagonal([-1., 0., 2.], [TAU, 1., 3.])
+    comp = diagnose_kpair(_read(tmp_path, t))["score_comparison"]
+    assert [q["lower_rank"] for q in comp["reference"]["links"]] == [1, 2]
+    assert comp["status"] == "agree" and comp["affected_decisions"] == []

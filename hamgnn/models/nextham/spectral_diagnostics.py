@@ -160,6 +160,14 @@ def _shares(matrix, n, checks):
     return dict(squared_frobenius=total, LL=ll, LR_RL=lr + rl, RR=rr)
 
 
+def _hermitian_form(product, checks):
+    """Evaluate ½(〈u,Hv〉 + 〈Hu,v〉) for a checked Hermitian operator."""
+    checks.check("restriction_non_hermiticity_ev", _peak(product - product.mH))
+    form = .5 * (product + product.mH)
+    checks.check("restriction_assembly_ev", _peak(form - product))
+    return form
+
+
 def _block_pairs(matrix, counts, checks, prefix):
     """Return one complete PP and QQ eigensystem per spin, allowing empty blocks."""
     return [(checks.solve(prefix + "_P", h[:n, :n]), checks.solve(prefix + "_Q", h[n:, n:]))
@@ -406,6 +414,12 @@ class SpectralReference:
                     widening_ev=(b8 - a8) - (b - a), possible_miss=b8 > a8 and b <= a)
 
     def _interventions(self, x, projected, shift, parts, rows, checks):
+        # Use Hermitian polarization for all restricted bilinear forms. In
+        # floating point a compression can vanish even when H is large.
+        # Audit both raw products before assembling any blocks. The full
+        # projection, original pencils and their residuals remain untouched.
+        projected = _hermitian_form(projected, checks)
+        x = _hermitian_form(x, checks)
         blocks = _block_pairs(projected, self.ref.counts, checks, "diagonal")
         edges = self._edges(projected, blocks, x, parts, checks)
         d0 = rows["D0"]
