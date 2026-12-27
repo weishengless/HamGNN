@@ -126,6 +126,20 @@ def test_migration_starts_at_zero_and_keeps_only_weights_and_reference(tmp_path,
         assert not dest.exists()
         with torch.no_grad():
             next(model.parameters()).add_(.25)
+        zero = tmp_path / "epoch-zero.pt"
+        with pytest.raises(ValueError, match="stop_after"):
+            train.run(cfg, zero, stop_after=0)
+        capsys.readouterr()
+        baseline = train.run(cfg, zero, migrate_v1_from=source, stop_after=0)
+        initial = torch.load(zero, weights_only=True)
+        assert initial["epoch"] == 0 and not initial["optimizer"]["state"]
+        assert "calibration" not in initial
+        for name, value in seed["model"].items():
+            if torch.is_tensor(value):
+                assert torch.equal(value, initial["model"][name]), name
+            else:
+                assert value == initial["model"][name]
+        assert train.run(cfg, zero, evaluate=True) == baseline
         capsys.readouterr()
         train.run(cfg, dest, migrate_v1_from=source, stop_after=1)
         events = [json.loads(row) for row in capsys.readouterr().out.splitlines()
@@ -138,6 +152,7 @@ def test_migration_starts_at_zero_and_keeps_only_weights_and_reference(tmp_path,
         assert migrated["epoch"] == 1 and "calibration" not in migrated
         assert {s["step"].item() for s in migrated["optimizer"]["state"].values()} == {1}
         origin = migrated["origin"]
+        assert initial["origin"] == origin
         assert origin["sha256"] == hashlib.sha256(before).hexdigest()
         assert origin["version"] == 1 and origin["epoch"] == 2
         assert origin["model_semantics"] == migrated["meta"]["model_semantics"]
