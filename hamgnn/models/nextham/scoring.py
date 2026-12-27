@@ -8,11 +8,11 @@ import numpy as np
 import torch
 
 from ...utils.constants import au2ang
-from ..overlap_reference import _EV, _graph_unit, _tensor, physical_blocks
+from ..overlap_reference import _graph_unit, _tensor
 from .band_edges import band_edges
-from .geometry import masks
 from .prediction_io import (array_digest, basis_id, fractional_point, frame_fields,
-                            physical_geometry, read_prediction, source_fields, write_kpair)
+                            physical_blocks_ev, physical_geometry, read_prediction, source_fields,
+                            write_kpair)
 from .reciprocal import assemble_pair
 from .records import check_graph_identity
 from .subspace import SubspaceReference
@@ -163,15 +163,18 @@ def score_prediction(path, labels, *, frame, source=None, occupied=None, kpoints
     if getattr(labels, "spin_order", ["up", "down"]) != ["up", "down"]:
         raise ValueError("expected up then down labels")
     data = physical_geometry(labels)
-    predicted = _aligned(prediction, data).double() * _EV[prediction.metadata["unit"]]
-    data.reference_unit = _graph_unit(labels)
-    for name in ("Hon", "Hoff"):
-        data[name] = _tensor(labels, name).detach().cpu()
-    on, off = masks(data)
-    target = torch.cat(physical_blocks(data, "H", on, off, data.inv_edge_idx))
-    target = target.double() * _EV[data.reference_unit]
+    active, predicted, pred_error = physical_blocks_ev(
+        data, _aligned(prediction, data), prediction.metadata["unit"])
+    blocks = []
+    for name, size in (("Hon", len(data.z)), ("Hoff", len(data.inv_edge_idx))):
+        block = _tensor(labels, name).detach().cpu()
+        if (block.dtype not in (torch.float32, torch.float64)
+                or block.shape != (size, 2, data.reference_orbitals.size(1)**2)):
+            raise ValueError(f"invalid physical {name} layout")
+        blocks.append(block)
+    _, target, label_error = physical_blocks_ev(data, torch.cat(blocks), _graph_unit(labels))
     data.reference_unit = "eV"
-    matrix = _matrix(data, predicted - target, torch.cat((on, off)).flatten(1))
+    matrix = _matrix(data, predicted - target, active)
     spectrum = _spectrum(data, labels, target, predicted, frame, prediction.metadata, occupied,
                          kpoints, degeneracy_tol, strict_spectrum, kpair_dir)
     # Bind model comparisons to identical ordered geometry and target operands.
@@ -179,6 +182,7 @@ def score_prediction(path, labels, *, frame, source=None, occupied=None, kpoints
     return dict(schema="nhg-score-v1", **identity, **source_fields(prediction.metadata),
                 basis_id=basis_id(data), prediction_sha256=prediction.metadata["record_sha256"],
                 label_sha256=array_digest(dict(operands, H_ev=target)),
+                pre_projection_max_abs_ev=dict(prediction=pred_error, label=label_error),
                 matrix=matrix, spectrum=spectrum)
 
 

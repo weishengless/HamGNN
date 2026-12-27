@@ -94,7 +94,8 @@ def physical_geometry(graph):
     return data
 
 
-def _checked_mask(data, h, unit):
+def physical_blocks_ev(data, h, unit, *, project=True):
+    """Check before symmetrization, using identical FP64 operations on both sides."""
     _check_unit(unit)
     n, width = data.reference_orbitals.shape
     mask = torch.cat(masks(data)).flatten(1)
@@ -103,10 +104,23 @@ def _checked_mask(data, h, unit):
     if not torch.isfinite(h).all() or h.masked_select(~mask[:, None]).count_nonzero():
         raise ValueError("expected finite predictions with zero padding")
     reverse = torch.cat((torch.arange(n), n + data.inv_edge_idx))
-    transposed = h[reverse].unflatten(-1, (width, width)).mT.flatten(-2)
-    if not torch.allclose(h, transposed, atol=_HERMITIAN_ATOL_EV / _EV[unit]):
-        raise ValueError("physical H must be Hermitian across reverse images")
-    return mask
+    # Subtract in the input unit before converting the absolute residual to eV.
+    # Relative slack would admit large one-sided errors on large diagonal scales.
+    values = h.double()
+    transpose = values[reverse].unflatten(-1, (width, width)).mT.flatten(-2)
+    difference = (values - transpose).abs()
+    onsite = float(difference[:n].max()) * _EV[unit]
+    offsite = float(difference[n:].max()) * _EV[unit] if len(reverse) > n else 0.
+    residual = dict(onsite=onsite, offsite=offsite, all=max(onsite, offsite))
+    if residual["all"] > _HERMITIAN_ATOL_EV:
+        raise ValueError("physical H must be Hermitian within 3e-6 eV (absolute)")
+    projected = (values + transpose) * (.5 * _EV[unit]) if project else None
+    return mask, projected, residual
+
+
+def _checked_mask(data, h, unit):
+    # The interchange file preserves the original values for residual reporting.
+    return physical_blocks_ev(data, h, unit, project=False)[0]
 
 
 def _native_fields(source):
