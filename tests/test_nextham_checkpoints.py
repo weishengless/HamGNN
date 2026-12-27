@@ -112,11 +112,11 @@ def test_migration_starts_at_zero_and_keeps_only_weights_and_reference(tmp_path,
         key = "1.overlap_reference._extra_state"
         invalid = dict(seed["model"], **{key: dict(seed["model"][key], unit="Hartree")})
         with pytest.raises(ValueError, match="reference mismatch"):
-            train._migrate_weights(model, invalid)
+            train._restore_weights(model, invalid)
         key = next(iter(dict(model.named_parameters())))
         invalid = dict(seed["model"], **{key: seed["model"][key].double()})
-        with pytest.raises(ValueError, match="incompatible legacy parameter"):
-            train._migrate_weights(model, invalid)
+        with pytest.raises(ValueError, match="incompatible checkpoint parameter"):
+            train._restore_weights(model, invalid)
         with pytest.raises(FileExistsError):
             train.run(cfg, source, migrate_v1_from=source)
         with pytest.raises(ValueError, match="choose one"):
@@ -146,3 +146,21 @@ def test_migration_starts_at_zero_and_keeps_only_weights_and_reference(tmp_path,
         train.run(cfg, dest, resume=True)
         assert torch.load(dest, weights_only=True)["origin"] == origin
         assert source.read_bytes() == before
+
+
+def test_fixed_reference_cannot_be_replaced_by_the_state_dict(tmp_path, monkeypatch):
+    cfg = small_config(tmp_path, coefficient_ev=-12.)
+    with torch.random.fork_rng(devices=[]), torch.jit.optimized_execution(False):
+        data, meta = train._data_and_meta(cfg)
+        model = train.make_model(data, cfg)
+        monkeypatch.setattr(train, "make_model", lambda *a: model)
+        source = tmp_path / "mislabelled.pt"
+        state = model.state_dict()
+        key = "1.overlap_reference._extra_state"
+        for change in (dict(coefficient=0.), dict(residual_unit="Hartree")):
+            mismatched = dict(state, **{key: dict(state[key], **change)})
+            train._save(source, model=mismatched, epoch=1, meta=meta)
+            before = source.read_bytes()
+            with pytest.raises(ValueError, match="reference mismatch"):
+                train.run(cfg, source, evaluate=True)
+            assert before == source.read_bytes()

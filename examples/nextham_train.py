@@ -253,23 +253,23 @@ def _load(path, meta, *, migrate_v1=False):
     return dict(model=state["model"], origin=origin)
 
 
-def _migrate_weights(model, weights):
+def _restore_weights(model, weights):
     # Extra state can otherwise replace a fixed coefficient, unit or taper
     # despite a matching configuration and a strict state-dict load.
     reference = model[1].overlap_reference
     expected = reference.get_extra_state()
     saved = weights.get("1.overlap_reference._extra_state", {})
     if not isinstance(saved, dict):
-        raise ValueError("invalid legacy checkpoint reference")
+        raise ValueError("invalid checkpoint reference")
     if expected["mode"] == "fit":
         expected.update(coefficient=saved.get("coefficient"), ready=True)
     if saved != expected:
-        raise ValueError("legacy checkpoint reference mismatch")
+        raise ValueError("checkpoint reference mismatch")
     for name, parameter in model.named_parameters():
         value = weights.get(name)
         if (not isinstance(value, torch.Tensor) or value.dtype != parameter.dtype
                 or value.shape != parameter.shape or not torch.isfinite(value).all()):
-            raise ValueError(f"incompatible legacy parameter {name}")
+            raise ValueError(f"incompatible checkpoint parameter {name}")
     model.load_state_dict(weights, strict=True)
 
 
@@ -302,12 +302,12 @@ def run(cfg, checkpoint, *, device="cpu", resume=False, evaluate=False, stop_aft
     epoch = 0
     origin = None
     if migrate_v1_from is not None:
-        _migrate_weights(model, state["model"])
+        _restore_weights(model, state["model"])
         origin = state["origin"]
         del state
     elif resume or evaluate:
         origin = state.get("origin")
-        model.load_state_dict(state["model"])
+        _restore_weights(model, state["model"])
         epoch = state["epoch"]
         if resume:
             optimizer.load_state_dict(state["optimizer"])

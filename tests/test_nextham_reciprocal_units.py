@@ -117,3 +117,21 @@ def test_nonzero_pair_keeps_relative_tolerance(unit):
     h[2, 0, 0] = (1 + 14e-6) / scale
     with pytest.raises(ValueError, match="Hamiltonian.*Hermitian"):
         assemble_k(graph, h, [0, 0, 0])
+
+
+@pytest.mark.parametrize("unit", ["eV", "Hartree"])
+@pytest.mark.parametrize("row", [2, 3])
+def test_relative_tolerance_cannot_depend_on_the_first_image(unit, row):
+    # allclose(a, b) uses rtol * abs(b). The real-space check visits
+    # both directions, including the one with zero on the right.
+    graph = _graph(unit)
+    h = torch.zeros(6, 2, 4, dtype=torch.double)
+    h[row, 0, 0] = 3.00001e-6 / (1 if unit == "eV" else HARTREE_TO_EV)
+    graph.Hon, graph.Hoff = h[:2], h[2:]
+    active = graph.reference_orbitals
+    i, j = graph.edge_index
+    with pytest.raises(ValueError, match="Hermitian"):
+        physical_blocks(graph, "H", active[:, :, None] & active[:, None, :],
+                        active[i, :, None] & active[j, None, :], torch.tensor([1, 0, 3, 2]))
+    with pytest.raises(ValueError, match="Hamiltonian.*Hermitian"):
+        assemble_k(graph, h, [0., 0., 0.])
