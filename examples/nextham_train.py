@@ -14,60 +14,23 @@ from typing import Optional
 
 import torch
 import yaml
-from e3nn import o3
 
 from hamgnn.models.continuous_collinear import continuous_collinear
-from hamgnn.models.hamgnn_output import HamGNNPlusPlusOut
 from hamgnn.models.nextham import NextHAMRepresentation
 from hamgnn.models.nextham.band_edges import band_edges
+from hamgnn.models.nextham.model_config import (
+    FORMAT_VERSION as _FORMAT_VERSION, MODEL_SEMANTICS as _MODEL_SEMANTICS,
+    build_model, model_config as _model_config,
+)
 from hamgnn.models.nextham.reciprocal import assemble_pair
 from hamgnn.models.nextham.subspace import SubspaceReference
 from hamgnn.models.nextham.timing import StageTimer
 from hamgnn.models.nextham.training_data import TrainingData
 
 
-# Bump the format for a new file schema, and the semantics whenever the
-# same weights would implement a different forward function.
-_FORMAT_VERSION = 2
-_MODEL_SEMANTICS = "periodic-collinear-v2/smooth-nonscalar-rms-eps1e-5"
-
-
 def _valid_kpoint(k):
     return (isinstance(k, (list, tuple)) and len(k) == 3
             and all(type(x) in (int, float) and math.isfinite(x) for x in k))
-
-
-def _model_config(model):
-    """Encode ordered hidden irreps as YAML-safe pairs without simplifying them."""
-    if "irreps_hidden" not in model:
-        return model
-    value = model["irreps_hidden"]
-    try:
-        if isinstance(value, (str, o3.Irrep)):
-            irreps = o3.Irreps(value)
-        elif isinstance(value, (list, tuple)):  # includes o3.Irreps
-            terms = []
-            for term in value:
-                if isinstance(term, (str, o3.Irrep)):
-                    term = (1, term)
-                if not isinstance(term, (list, tuple)):
-                    raise ValueError
-                mul, ir = term
-                # e3nn 0.5 expects a tuple for (degree, parity), even in YAML.
-                terms.append((mul, tuple(ir) if isinstance(ir, list) else ir))
-            irreps = o3.Irreps(terms)
-        else:
-            raise ValueError
-    except (AssertionError, TypeError, ValueError) as exc:
-        raise ValueError("invalid model.irreps_hidden") from exc
-    # bool is an int subclass and compares equal to 0 or 1 in metadata.
-    if not irreps.count("0e") or any(
-            type(m) is not int or m < 0 or type(ir.l) is not int or ir.l < 0
-            or type(ir.p) is not int or ir.p not in (-1, 1) for m, ir in irreps):
-        raise ValueError("invalid model.irreps_hidden")
-    if isinstance(value, str):
-        return model
-    return dict(model, irreps_hidden=[[m, str(ir)] for m, ir in irreps])
 
 
 @dataclass
@@ -142,18 +105,9 @@ class Config:
 
 
 def make_model(data, cfg):
-    rep = NextHAMRepresentation(cutoff=cfg.cutoff, nao_max=data.nao_max,
-                                basis_def=data.basis_def, **_model_config(cfg.model))
-    reference = dict(basis_overrides=data.basis_def, unit="eV", residual_unit="eV",
-                     taper=dict(width=cfg.width, radii=data.radii))
-    if cfg.coefficient_ev is not None:
-        reference.update(mode="fixed", coefficient=cfg.coefficient_ev)
-    head = HamGNNPlusPlusOut(
-        rep.irreps_node_features, rep.irreps_node_features, nao_max=data.nao_max,
-        ham_only=True, spin_constrained=True, collinear_spin=True, soc_switch=False,
-        overlap_reference=reference,
-    )
-    return torch.nn.ModuleList([rep, head])
+    return build_model(nao_max=data.nao_max, basis_def=data.basis_def, radii=data.radii,
+                       cutoff=cfg.cutoff, width=cfg.width, coefficient_ev=cfg.coefficient_ev,
+                       model=cfg.model)
 
 
 def _resolve_execution(configured, *, grouped=False, orbital_maps=False,
