@@ -10,10 +10,10 @@ import torch
 from ...utils.constants import au2ang
 from ..overlap_reference import _graph_unit, _tensor
 from .band_edges import band_edges
-from .input_evidence import CheckedLabels
+from .input_evidence import CheckedLabels, comparison_identity
 from .prediction_io import basis_id, physical_blocks_ev, physical_geometry, read_prediction, write_kpair
 from .reciprocal import assemble_pair
-from .records import (array_digest, check_graph_identity, checked_sha256, fractional_point,
+from .records import (array_digest, check_graph_identity, fractional_point,
                       frame_fields, source_fields)
 from .score_receipt import check_export_tolerance
 from .subspace import SubspaceReference
@@ -198,8 +198,7 @@ def score_prediction(path, labels, *, frame, source=None, occupied=None, kpoints
                    pre_projection_max_abs_ev=dict(prediction=pred_error, label=label_error),
                    matrix=matrix)
     if checked is not None:
-        # Hashes keyed by stable atom ID survive consistent permutations across runs.
-        receipt["signed_moments_sha256"] = checked.pins["signed_moments_sha256"]
+        receipt.update(checked.comparison_fields())
     for seed in ("initialization_seed", "order_seed"):
         if seed in prediction.metadata:
             receipt[seed] = prediction.metadata[seed]
@@ -253,19 +252,13 @@ class _ChannelSummary:
                     equal_parent_seed=_mean_metrics(seeds))
 
 
-def _magnetic_state(row):
-    if row.get("input_status") == "pinned":
-        return checked_sha256(row.get("signed_moments_sha256"))
-    if "signed_moments_sha256" in row or row.get("input_status", "unverified") != "unverified":
-        raise ValueError("inconsistent magnetic input status")
-    return None
-
-
-def aggregate_scores(rows):
+def aggregate_scores(rows, *, registration_for=None):
     """Reduce scalar frame reports by data version, panel, role and model.
 
     Within a seed, average frames within each parent before giving those parents
     equal weight. Finally average the seed means. Empty groups have no vote.
+    For matched inputs supply registration_for(row) returning the independently
+    pinned InputFiles for that run and frame. Otherwise the summary is descriptive.
     """
     fields = ("dataset_id", "panel", "split", "exposure", "model_id")
     groups, frames, seen = {}, {}, set()
@@ -275,7 +268,7 @@ def aggregate_scores(rows):
         key = tuple(row[k] for k in fields)
         frame = (row["dataset_id"], row["frame_id"])
         identity = (row["panel"], row["parent_id"], row["split"], row["exposure"],
-                    row["basis_id"], row["label_sha256"], _magnetic_state(row))
+                    row["basis_id"], row["label_sha256"], comparison_identity(row, registration_for))
         if frames.setdefault(frame, identity) != identity:
             raise ValueError("inconsistent identity for the same frame")
         seed = row["seed_id"]
@@ -298,7 +291,8 @@ def aggregate_scores(rows):
     for key, group in sorted(groups.items()):
         matrix = {region: {ch: acc.summary() for ch, acc in channels.items()}
                   for region, channels in group["matrix"].items()}
-        result.append(dict(group, matrix=matrix))
+        result.append(dict(group, matrix=matrix,
+                           input_check="registered" if registration_for is not None else "descriptive_only"))
     return result
 
 
@@ -325,8 +319,12 @@ def _paired_points(left, right):
     return points
 
 
-def pair_scores(rows):
-    """Match R2 and four-layer scores by identity, retaining both checkpoint IDs."""
+def pair_scores(rows, *, registration_for=None):
+    """Join R2 and four-layer scores by identity, retaining both checkpoint IDs.
+
+    Pass registration_for(row) as in aggregate_scores for matched comparisons.
+    A descriptive replay alone cannot establish a common H0/Sg registration.
+    """
     fields = ("dataset_id", "panel", "split", "exposure", "parent_id", "frame_id", "seed_id")
     groups = {}
     for row in rows:
@@ -343,8 +341,12 @@ def pair_scores(rows):
         if len(pair) != 2:
             raise ValueError("missing paired model score")
         a, b = pair["r2"], pair["nextham4"]
-        if _magnetic_state(a) != _magnetic_state(b):
+        left_spin, left_reference = comparison_identity(a, registration_for)
+        right_spin, right_reference = comparison_identity(b, registration_for)
+        if left_spin != right_spin:
             raise ValueError("different magnetic inputs for paired scores")
+        if left_reference != right_reference:
+            raise ValueError("different H0/Sg inputs for paired scores")
         if a["basis_id"] != b["basis_id"] or a["label_sha256"] != b["label_sha256"]:
             raise ValueError("different label or basis for paired scores")
         delta = {}
@@ -357,6 +359,7 @@ def pair_scores(rows):
                 value = right["mae_ev"] - left["mae_ev"] if left["count"] else None
                 delta[region][name] = value
         output.append(dict(zip(fields, key), r2=source_fields(a), nextham4=source_fields(b),
+                           input_check="registered" if registration_for is not None else "descriptive_only",
                            basis_id=a["basis_id"], label_sha256=a["label_sha256"],
                            mae_delta_ev=delta, spectrum_status=a["spectrum"]["status"],
                            points=_paired_points(a["spectrum"], b["spectrum"])))

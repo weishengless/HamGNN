@@ -178,7 +178,8 @@ Each map row has a unique `frame_id` and binds the following fields.
 | `dataset_id`, `frame_id`, `frame_sha256` | Data version and frame ID, plus `record_digest(frame_fields(frame))` from `hamgnn.models.nextham.records` |
 | `graph`, `moments`, `graph_sha256`, `moments_sha256` | Trusted graph NPZ and numeric initial-moment NPY locators relative to the map and their exact byte digests |
 | `labels`, `labels_sha256` | Optional pair for later scoring. Prediction opens neither the label file nor its contents |
-| `atom_order_sha256`, `h0_sg_sha256`, `signed_moments_sha256` | Outputs of `input_fingerprints(graph, signed_moments)` on the registered source |
+| `atom_order_sha256`, `h0_sg_sha256`, `signed_moments_sha256` | Source order, exact reference inputs and signed magnetic state from `input_fingerprints(graph, signed_moments)` |
+| `canonical_h0_sg_sha256` | Additional output of the same function for matched comparisons. Older maps remain usable for replay |
 | `external` | Optional list of externally reconstructed predictions with model, seed and checkpoint IDs and `h_sha256 = physical_h_digest(h, unit)` |
 | `grant_sha256` | Only for the approved A14 profile. Must equal the separately pinned original roster digest |
 
@@ -253,9 +254,19 @@ The CLI accepts one version per invocation. Predictions retain model, seed and
 checkpoint identity. The example predictor uses model depth, the configured
 seed and a SHA-256 of the actual checkpoint bytes. Embedded frame and
 exposure tags must agree before inference, publication and scoring.
+On the geometry path, `label_exposure="absent"` can describe a file without
+labels. On a scoring graph the tag, when supplied, must equal the frame's
+exposure at both load and use. Legacy untagged graphs remain usable.
 For matched runs use an explicit `seed_id` such as `B1`. Numeric
 `initialization_seed` and `order_seed` values are separate metadata.
 The v2 trainer's numeric seed identifier alone cannot define a paired run.
+For a native run, freeze an independent mapping from each pairing ID to
+the two original (model ID, checkpoint digest, native seed ID, initialization
+seed, order seed) tuples, with the corresponding input map pins. Verify
+that mapping against the run records before joining by pairing ID in a
+separate analysis. Keep the checkpoints, predictions and receipts intact.
+`pair_scores` accepts already assigned pairing IDs and rejects numeric seed
+IDs. Equal RNG seeds confer no pairing authority.
 
 A `nhg-prediction-v1` record consists of `<frame_id>.json` and a sibling NPZ.
 The NPZ contains the geometry fields, boolean `mask[N+E,d²]`, optional stable
@@ -305,6 +316,47 @@ partner, duplicate key or changed filling fails. `mae_delta_ev` is four-layer
 minus R2 MAE per group and channel. The same join is available as
 `pair_scores(rows)` on the scalar reports.
 
+### Matched inputs for E2/E3
+
+E1 replay and legacy summaries default to `input_check="descriptive_only"`.
+Both reducers reject conflicting magnetic assignments or conflicting known
+H₀/Sg hashes, even in this mode. For E2/E3 use `--require-matched-inputs`
+with an independently pinned input map. Add `--paired` to require both arms
+per frame and pairing ID. The single-map CLI checks the same registration
+for all predictions of a frame.
+
+For separately scored arms, first authenticate each frozen score file by
+its independent pin. Resolve the registration by the intended run and frame,
+using the original trusted `load_input_map` or A14 scoring preflight for each
+run. For example, with one dataset and `maps_by_run` containing those results,
+
+```python
+from hamgnn.models.nextham.scoring import aggregate_scores, pair_scores
+
+def registration_for(row):
+    key = (row["model_id"], row["seed_id"], row["checkpoint_id"])
+    return maps_by_run[key][row["frame_id"]]
+
+pairs = pair_scores(rows, registration_for=registration_for)
+summary = aggregate_scores(rows, registration_for=registration_for)
+```
+
+`input_check="registered"` requires the frame, input map pin, signed moments
+and canonical reference digest to agree with each arm's independent registration.
+Missing evidence fails. Each prediction verifies the digest on the actual
+registered graph. The scorer checks the prediction evidence against that map
+without reopening geometry. A claim in a score alone cannot enable this mode.
+The digest orders atoms by stable ID and directed images by both IDs and
+integer translation relative to primary-cell representatives. It binds
+elements, active slot order, the H₀ unit and the exact active H₀ and
+dimensionless Sg values, including dtype. Padding is ignored. Identical spin
+copies of H₀ count once. Use the same units and precision in both registrations.
+Ordered label identity and periodic alignment remain separate requirements.
+The aggregate checks consistent inputs across observations of the same frame.
+Only the paired join checks partner coverage.
+
+### Matrix and spectral outputs
+
 Supply the independent label graph with the same registered geometry and
 `Hon[N,2,d²]`, `Hoff[E,2,d²]` in its own `reference_unit`, up then down.
 The scorer selects the prediction by frame ID and checks the full identity.
@@ -344,6 +396,8 @@ the maximum absolute error and the linearly interpolated 95th percentile of
   then parents per seed, then seeds equally. Empty groups do not vote.
   The last two average per-frame RMSEs and per-frame tail statistics.
   The pooled maximum is exact. No pooled quantile is inferred from frame quantiles.
+  `equal_parent_seed` summarizes matrices only. A spectral benchmark would
+  require a separate k → frame → window → parent → seed reduction.
 
 Pass `--occupied` explicitly for spectra, with repeatable fractional `--kpoint`
 (default Γ). Physical `Son[N,d²]` and `Soff[E,d²]` are dimensionless. Sg cannot
@@ -393,7 +447,9 @@ Freeze the exact `frames.jsonl` bytes outside the transfer directory.
 Select the expected record digest independently using
 `score_receipt.select_record_sha256` with the trusted receipt pin, frame,
 source, k, filling, basis and both operand digests. The selector rejects
-missing and ambiguous matches. Never take an expected digest from the
+missing and ambiguous matches. Numerical coordinate equality is exact,
+so either sign of zero selects the same point. Digest reconstruction uses
+the selected point's frozen representation. Never take an expected digest from the
 arriving sidecar. Verification against the receipt identifies a specific
 export. The separate score field `input_status` describes whether the
 upstream input map was pinned.

@@ -13,7 +13,7 @@ from hamgnn.models.nextham.score_receipt import check_export_tolerance
 from .nextham_inputs import add_inputs, requests, trusted_graph
 
 
-def _scores(args, items, paired):
+def _scores(args, items, paired, registration_for):
     sources = {}
     for directory in args.predictions:
         marker = directory / ".complete.json"
@@ -40,7 +40,7 @@ def _scores(args, items, paired):
             reports.append(row)
             yield row
         if paired is not None:
-            for pair in pair_scores(reports):
+            for pair in pair_scores(reports, registration_for=registration_for):
                 paired.write(json.dumps(pair, allow_nan=False).encode("utf-8") + b"\n")
         del labels
 
@@ -51,6 +51,8 @@ def main():
     parser.add_argument("--predictions", type=Path, action="append", required=True,
                         help="directory with <frame_id>.json pairs, repeat for other models or seeds")
     parser.add_argument("--paired", action="store_true", help="require complete R2/nextham4 pairs by seed")
+    parser.add_argument("--require-matched-inputs", action="store_true",
+                        help="check H0/Sg and initial moments against the pinned input map")
     parser.add_argument("--occupied", type=int, help="total occupied levels over both spins")
     parser.add_argument("--kpoint", nargs=3, type=float, action="append", help="fractional k, repeatable")
     parser.add_argument("--degeneracy-tol", type=float, default=1e-8, help="eV")
@@ -62,16 +64,24 @@ def main():
         if args.occupied is None:
             parser.error("export requires --occupied")
     items = requests(args)
+    registration_for = None
+    if args.require_matched_inputs:
+        if not args.input_map:
+            parser.error("--require-matched-inputs requires a pinned --input-map")
+        by_frame = {frame["frame_id"]: files for frame, files in items}
+
+        def registration_for(row):
+            return by_frame[row["frame_id"]]
     if set(args.export_frame) - {frame["frame_id"] for frame, _ in items}:
         parser.error("unknown export frame")
     args.output_dir.mkdir(parents=True, exist_ok=False)
     pairs = new_file(args.output_dir / "pairs.jsonl") if args.paired else nullcontext()
     with new_file(args.output_dir / "frames.jsonl") as stream, pairs as paired:
         def records():
-            for row in _scores(args, items, paired):
+            for row in _scores(args, items, paired, registration_for):
                 stream.write(json.dumps(row, allow_nan=False).encode("utf-8") + b"\n")
                 yield row
-        summary = aggregate_scores(records())
+        summary = aggregate_scores(records(), registration_for=registration_for)
     with new_file(args.output_dir / "summary.json") as stream:
         stream.write(json.dumps(summary, allow_nan=False, indent=2).encode("utf-8") + b"\n")
     print(json.dumps(dict(frames=len(items), runs=len(args.predictions))))

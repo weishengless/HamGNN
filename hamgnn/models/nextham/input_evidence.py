@@ -16,13 +16,15 @@ import torch
 
 from ..overlap_reference import _check_unit, _graph_unit, _tensor, _working_unit
 from .a14 import preflight_a14
-from .geometry import FIELDS, atom_ids, validated_geometry
+from .geometry import FIELDS, atom_ids, masks, validated_geometry
 from .records import (array_digest, check_graph_identity, checked_sha256, frame_fields, identifier,
                       pinned_bytes, record_digest, source_fields, strict_json)
 
 
 _INPUT_HASHES = {"atom_order_sha256", "h0_sg_sha256", "signed_moments_sha256"}
 _PINS = _INPUT_HASHES | {"frame_sha256", "graph_sha256", "moments_sha256"}
+_REFERENCE = "canonical_h0_sg_sha256"  # Optional for replay of pre-R2 registrations.
+_COMPARISON = ("signed_moments_sha256", _REFERENCE, "input_map_sha256")
 
 
 def _array(x):
@@ -35,8 +37,44 @@ def atom_order_digest(graph):
                              slots=_array(graph.reference_orbitals)))
 
 
+def _canonical_reference(data, ids, order, reference):
+    """Bind active H0/Sg entries to stable sites and directed periodic images."""
+    i, j = data.edge_index
+    shift = data.cell_shift.long()
+    if "cell" in data:
+        # Express images relative to representatives in the primary cell.
+        frac = torch.linalg.solve(data.cell.double().T, data.pos.double().T).T
+        wraps = frac.floor().long()
+        shift = shift + wraps[j] - wraps[i]
+    keys = torch.cat((ids[data.edge_index].T, shift), dim=1).numpy()
+    edges = np.lexsort(keys.T[::-1])
+    fields = dict(atom_ids=ids.numpy()[order], z=data.z.numpy()[order],
+                  slots=data.reference_orbitals.numpy()[order], images=keys[edges],
+                  unit=reference["unit"])
+    onsite, offsite = masks(data)
+    for names, mask, rows in ((("Hon0", "Sgon"), onsite, order),
+                              (("Hoff0", "Sgoff"), offsite, edges)):
+        active = mask.flatten(1).numpy()[rows]
+        for name in names:
+            x = reference[name]
+            if x.ndim == 2:
+                x = x[:, None, :]
+            channels = (1, 2) if name.startswith("H") else (1,)
+            if (x.dtype.kind != "f" or x.ndim != 3 or x.shape[1] not in channels
+                    or x.shape[::2] != active.shape):
+                raise ValueError(f"invalid registered {name} layout")
+            values = x[rows].transpose(0, 2, 1)[active]
+            if not np.isfinite(values).all():
+                raise ValueError(f"nonfinite registered {name}")
+            # A repeated spin-independent column is equivalent to a single copy.
+            if values.shape[1] == 2 and np.array_equal(values[:, 0], values[:, 1]):
+                values = values[:, :1]
+            fields[name] = values
+    return array_digest(fields)
+
+
 def input_fingerprints(graph, signed_moments):
-    """Compute the three expected fields on independently registered inputs."""
+    """Compute source-order and comparison digests on registered inputs."""
     unit = _working_unit(graph)
     geometry = validated_geometry(graph)
     ids = atom_ids(graph)
@@ -50,6 +88,7 @@ def input_fingerprints(graph, signed_moments):
     reference["unit"] = np.frombuffer(unit.encode("ascii"), dtype=np.uint8)
     return dict(atom_order_sha256=atom_order_digest(graph),
                 h0_sg_sha256=array_digest(reference),
+                canonical_h0_sg_sha256=_canonical_reference(geometry, ids, order, reference),
                 signed_moments_sha256=array_digest(dict(atom_ids=ids.numpy()[order],
                                                          signed=moments.astype(np.float64)[order])))
 
@@ -63,7 +102,7 @@ def validate_evidence(proof, frame):
     """Validate the public, locator-free evidence carried by a prediction."""
     required = _PINS | {"input_map_sha256"}
     if (not isinstance(proof, dict) or not required <= proof.keys()
-            or proof.keys() - required - {"grant_sha256", "labels_sha256"}):
+            or proof.keys() - required - {"grant_sha256", "labels_sha256", _REFERENCE}):
         raise ValueError("invalid input evidence fields")
     for value in proof.values():
         checked_sha256(value)
@@ -101,6 +140,8 @@ class CheckedInputs:
         proof = dict(self.pins)
         validate_evidence(proof, frame)
         actual = input_fingerprints(graph, self.moments if moments is None else moments)
+        if _REFERENCE not in proof:
+            del actual[_REFERENCE]
         for name, digest in actual.items():
             if digest != proof[name] or getattr(graph, name, digest) != digest:
                 raise ValueError(f"{name} mismatch")
@@ -119,6 +160,12 @@ class CheckedLabels:
     fingerprint: str
     operation: Optional[str]
     external: MappingProxyType
+
+    def comparison_fields(self):
+        """Never upgrade legacy evidence by inferring a common reference from labels."""
+        if _REFERENCE not in self.pins:
+            return {"signed_moments_sha256": self.pins["signed_moments_sha256"]}
+        return {k: self.pins[k] for k in _COMPARISON}
 
     def check_prediction(self, metadata, h):
         if metadata.get("input_evidence") != dict(self.pins):
@@ -176,6 +223,29 @@ class InputFiles:
         return CheckedLabels(graph, self.pins, _label_fingerprint(graph), self.operation, self.external)
 
 
+def comparison_identity(row, registration_for):
+    """Return comparable digests, checking the independent map of each requested run."""
+    if row.get("input_status") != "pinned":
+        if any(k in row for k in _COMPARISON) or row.get("input_status", "unverified") != "unverified":
+            raise ValueError("inconsistent magnetic input status")
+        if registration_for is not None:
+            raise ValueError("matched inputs require an independent registration")
+        return None, None
+
+    signed = checked_sha256(row.get("signed_moments_sha256"))
+    reference = None
+    if _REFERENCE in row or "input_map_sha256" in row:
+        reference = checked_sha256(row.get(_REFERENCE))
+        checked_sha256(row.get("input_map_sha256"))
+    if registration_for is not None:
+        files = registration_for(row)
+        if (not isinstance(files, InputFiles) or reference is None or files.labels is None
+                or any(files.pins.get(k) != row[k] for k in _COMPARISON)):
+            raise ValueError("missing or inconsistent H0/Sg input registration")
+        validate_evidence(dict(files.pins), dict(row, schema="nhg-frame-v1"))
+    return signed, reference
+
+
 def _join(path, pin, frames, grant=None, operation=None):
     path = Path(path)
     requested = {}
@@ -187,7 +257,7 @@ def _join(path, pin, frames, grant=None, operation=None):
     result, seen = {}, set()
     for line in pinned_bytes(path, pin).decode("utf-8").splitlines():
         row = strict_json(line)
-        allowed = _PINS | {"dataset_id", "frame_id", "graph", "moments", "labels",
+        allowed = _PINS | {_REFERENCE, "dataset_id", "frame_id", "graph", "moments", "labels",
                            "labels_sha256", "grant_sha256", "external"}
         if (not isinstance(row, dict) or row.keys() - allowed
                 or not isinstance(row.get("external", []), list)):
@@ -202,6 +272,8 @@ def _join(path, pin, frames, grant=None, operation=None):
         if row.get("dataset_id") != frame["dataset_id"] or row.get("grant_sha256") != grant:
             raise ValueError("input map dataset or grant mismatch")
         proof = {k: checked_sha256(row.get(k)) for k in _PINS}
+        if _REFERENCE in row:
+            proof[_REFERENCE] = checked_sha256(row[_REFERENCE])
         proof["input_map_sha256"] = pin
         if grant is not None:
             proof["grant_sha256"] = grant
