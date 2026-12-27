@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import torch
-from torch import Tensor
+from torch import Tensor, nn
 
 from ..utils.periodic import validate_cartesian_shifts
 
@@ -202,6 +202,74 @@ def _exchange(graph, spin, j_on, j_off, *, exchange_mode="cell"):
     return at_source + center, at_source[src] + local[dst] * zero[:, None] + incoming[group]
 
 
+def _validate_collinear_head(head):
+    if (not head.collinear_spin or not head.spin_constrained or head.soc_switch
+            or not head.ham_only or head.calculate_band_energy or head.add_H0
+            or head.zero_point_shift or head.add_quartic or not head.use_learned_weight):
+        raise ValueError("expected a collinear, learned-weight J head without SOC, H0 or band postprocessing")
+
+
+class _OrbitalMaps(nn.Module):
+    """Fixed spherical-to-orbital and scalar-J maps for a single output head."""
+
+    def __init__(self, head):
+        super().__init__()
+        self.register_buffer("transform", None, persistent=False)
+        self.register_buffer("j_channel", None, persistent=False)
+        self._built_for = None
+        self.register_load_state_dict_post_hook(self._invalidate)
+        self.prepare(head)
+
+    @staticmethod
+    def _invalidate(module, incompatible_keys):
+        # The checkpoint includes the head's Clebsch-Gordan coefficients.
+        module._built_for = None
+
+    def prepare(self, head):
+        cg = next(head.cg_calculator.buffers())
+        if self._built_for == (cg.device, cg.dtype):
+            return
+        # Recompute after a precision change. Casting a pre-scaled float32
+        # map to float64 loses precision compared with scaling the cast CGs.
+        # Keep normal buffers even when setup runs inside inference_mode.
+        with torch.inference_mode(False), torch.no_grad():
+            basis = torch.eye(head.nao_max ** 2, dtype=cg.dtype, device=cg.device)
+            dims = head.hamiltonian_irreps_dimensions.tolist()
+            blocks = head.merge_tensor_components(basis.split(dims, dim=-1))
+            self.transform = head.reorder_matrix(blocks).contiguous()
+            # Scalar J repeats a shell-pair channel throughout each submatrix.
+            # Passing the channel numbers through the original expansion also
+            # preserves its distinct convention (no orbital reordering).
+            channels = torch.arange(head.num_blocks, device=cg.device)
+            self.j_channel = head.construct_j_coupling_matrix(channels[None]).flatten()
+            self._built_for = (cg.device, cg.dtype)
+
+    def matrix(self, values: Tensor) -> Tensor:
+        return values @ self.transform.to(values)
+
+    def coupling(self, values: Tensor) -> Tensor:
+        return values.index_select(-1, self.j_channel)
+
+
+def configure_orbital_maps(head, enabled: bool = True) -> None:
+    """Opt into precomputed OpenMX maps for collinear_blocks on this head.
+
+    Call after loading the head. The maps add no parameters or checkpoint
+    entries. Disabling them restores the original per-shell readout.
+    """
+    if not enabled:
+        if hasattr(head, "_orbital_maps"):
+            del head._orbital_maps
+        return
+
+    from .hamgnn_output import HamGNNPlusPlusOut
+
+    if not isinstance(head, HamGNNPlusPlusOut) or head.ham_type != "openmx":
+        raise ValueError("orbital maps require an OpenMX HamGNNPlusPlusOut head")
+    _validate_collinear_head(head)
+    head._orbital_maps = _OrbitalMaps(head).train(head.training)
+
+
 def collinear_blocks(head, graphs: PairGraphs, features, spin: Tensor, *,
                      exchange_mode: str = "cell") -> Tensor:
     """Assemble the PAO blocks given environment features and signed spin coefficients.
@@ -215,21 +283,26 @@ def collinear_blocks(head, graphs: PairGraphs, features, spin: Tensor, *,
     """
     if exchange_mode not in ("cell", "periodic"):
         raise ValueError("exchange_mode must be 'cell' or 'periodic'")
-    if (not head.collinear_spin or not head.spin_constrained or head.soc_switch
-            or not head.ham_only or head.calculate_band_energy or head.add_H0
-            or head.zero_point_shift or head.add_quartic or not head.use_learned_weight):
-        raise ValueError("expected a collinear, learned-weight J head without SOC, H0 or band postprocessing")
+    _validate_collinear_head(head)
     g = graphs.output
     head.validate_elements_in_basis_def(g)
     if spin.shape != g.z.shape or not torch.isfinite(spin).all():
         raise ValueError("expected one signed spin coefficient per atom")
     node, edge = features["node_attr"], features["edge_attr"][graphs.rows]
     inv = g.inv_edge_idx
-    dims = head.hamiltonian_irreps_dimensions.tolist()
+    maps = getattr(head, "_orbital_maps", None)
+    if maps is None:
+        dims = head.hamiltonian_irreps_dimensions.tolist()
 
-    def matrix(values):
-        blocks = torch.split(values, dims, dim=-1)
-        return head.reorder_matrix(head.merge_tensor_components(blocks))
+        def matrix(values):
+            blocks = torch.split(values, dims, dim=-1)
+            return head.reorder_matrix(head.merge_tensor_components(blocks))
+
+        def coupling(values):
+            return head.construct_j_coupling_matrix(values).flatten(1)
+    else:
+        maps.prepare(head)
+        matrix, coupling = maps.matrix, maps.coupling
 
     def pair(onsite, offsite):
         a = head.symmetrize_onsite_hamiltonian(matrix(onsite(node)))
@@ -238,8 +311,8 @@ def collinear_blocks(head, graphs: PairGraphs, features, spin: Tensor, *,
 
     base_on, base_off = pair(head.onsite_hamiltonian_network, head.offsite_hamiltonian_network)
     w_on, w_off = pair(head.onsite_weight_network, head.offsite_weight_network)
-    j_on = head.construct_j_coupling_matrix(head.onsite_J_network(node)).flatten(1)
-    j_off = head.construct_j_coupling_matrix(head.offsite_J_network(edge)).flatten(1)
+    j_on = coupling(head.onsite_J_network(node))
+    j_off = coupling(head.offsite_J_network(edge))
     envelope = graphs.envelope
     gate = envelope.to(j_on)
     on, off = _exchange(g, spin.to(j_on), j_on, j_off * gate[:, None],
