@@ -6,7 +6,7 @@ import pytest
 import torch
 from torch_geometric.data import Data
 
-from hamgnn.models.nextham.reciprocal import assemble_k
+from hamgnn.models.nextham.reciprocal import assemble_k, assemble_pair
 from hamgnn.models.overlap_reference import HARTREE_TO_EV
 
 
@@ -103,6 +103,68 @@ def test_gradients_reach_both_directions_and_k_but_skip_padding():
         assert torch.isfinite(grad).all() and grad[raw.isnan()].count_nonzero() == 0
 
 
+@pytest.mark.parametrize("unit, scale", [("eV", 1.), ("Hartree", HARTREE_TO_EV)])
+@pytest.mark.parametrize("k, dtype", [([0., 0., 0.], torch.float64), (K, torch.complex128)])
+def test_pair_matches_separate_assemblies_and_gradients(unit, scale, k, dtype):
+    data, h = crystal()
+    data.reference_unit = unit
+    target = (h / scale).requires_grad_()
+    prediction = ((.75 * h + .125) / scale).float().requires_grad_()
+    inputs = target, prediction, data.Son.requires_grad_(), data.Soff.requires_grad_()
+    pair = assemble_pair(data, target, prediction, k)
+    ht, sk = assemble_k(data, target, k)
+    hp, _ = assemble_k(data, prediction, k)
+    separate = ht, hp, sk
+    for actual, expected in zip(pair, separate):
+        assert actual.dtype == dtype and expected.dtype == torch.complex128
+        torch.testing.assert_close(actual.to(expected), expected)
+
+    def gradients(outputs):
+        loss = sum(x.abs().square().sum() for x in outputs)
+        return torch.autograd.grad(loss, inputs)
+
+    grads = gradients(pair)
+    torch.testing.assert_close(grads, gradients(separate))
+    for raw, grad in zip(inputs, grads):
+        assert torch.isfinite(grad).all() and grad[raw.isnan()].count_nonzero() == 0
+
+
+@pytest.mark.parametrize("kx", [1.e-15, 1.])
+def test_pair_only_uses_real_matrices_at_exact_gamma(kx):
+    data, h = crystal()
+    pair = assemble_pair(data, h, -h, [kx, 0., 0.])
+    assert all(x.dtype == torch.complex128 for x in pair)
+
+
+def test_pair_keeps_phase_derivatives_at_gamma():
+    data, h = crystal()
+    k = torch.zeros(3, dtype=torch.float32, requires_grad=True)
+    ht, hp, sk = assemble_pair(data, h, 2 * h, k)
+    assert all(x.dtype == torch.complex128 for x in (ht, hp, sk))
+    loss = (ht[0, 0, 2] + hp[0, 0, 2] + sk[0, 2]).imag
+    dk, = torch.autograd.grad(loss, k)
+    torch.testing.assert_close(dk, k.new_tensor([3.01 * 12 * torch.pi, 0., 0.]))
+
+
+def test_pair_validates_both_hamiltonians_and_physical_overlap_before_summing():
+    data, h = crystal()
+    gamma = [0., 0., 0.]
+    bad = h.clone()
+    # Equal and opposite errors on different images cancel at Gamma.
+    bad[2, 0, 1] += 1.
+    bad[4, 0, 1] -= 1.
+    for invalid in (bad, h[:-1], h.to(torch.complex128)):
+        for target, prediction in ((invalid, h), (h, invalid)):
+            with pytest.raises(ValueError, match="Hamiltonian"):
+                assemble_pair(data, target, prediction, gamma)
+    data.Soff[3, 0, 3] = float("inf")
+    with pytest.raises(ValueError, match="Soff"):
+        assemble_pair(data, h, -h, gamma)
+    data.inv_edge_idx[0] = 3
+    with pytest.raises(ValueError, match="inv_edge_idx"):
+        assemble_pair(data, h, -h, gamma)
+
+
 def test_empty_edges():
     data, h = crystal()
     data.edge_index = data.edge_index[:, :0]
@@ -111,6 +173,8 @@ def test_empty_edges():
     hk, sk = assemble_k(data, h[:2], [0, 0, 0])
     torch.testing.assert_close(hk[0].diagonal().real, h.new_tensor([1., 2., 3.]))
     assert hk[:, :2, 2].count_nonzero() == sk[:2, 2].count_nonzero() == 0
+    pair = assemble_pair(data, h[:2], -h[:2], [0, 0, 0])
+    torch.testing.assert_close(pair, (hk.real, -hk.real, sk.real))
 
 
 def test_many_images_accumulate_in_double_across_chunks():
@@ -130,6 +194,11 @@ def test_many_images_accumulate_in_double_across_chunks():
     torch.testing.assert_close(hk.real, torch.full_like(hk.real, 2048.))
     hk.real.sum().backward()
     torch.testing.assert_close(h.grad, torch.ones_like(h))
+    target, prediction, sk = assemble_pair(data, -h.detach(), h, [0, 0, 0])
+    torch.testing.assert_close((target, prediction), (-hk.real, hk.real))
+    torch.testing.assert_close(sk, torch.ones_like(sk))
+    grad, = torch.autograd.grad(prediction.sum(), h)
+    torch.testing.assert_close(grad, h.grad)
 
 
 @pytest.mark.parametrize("name", ["Son", "Soff"])
@@ -139,6 +208,8 @@ def test_physical_overlap_required_even_with_geometry_overlap(name):
     del data[name]
     with pytest.raises(ValueError, match="physical Son and Soff"):
         assemble_k(data, h, K)
+    with pytest.raises(ValueError, match="physical Son and Soff"):
+        assemble_pair(data, h, h, [0, 0, 0])
 
 
 def test_reject_bad_image_data_before_fourier_sum():
