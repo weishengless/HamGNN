@@ -122,12 +122,12 @@ def test_incompatible_head(head, monkeypatch):
     "cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA"),
 )])
 def test_round_trip_without_intermediate_forward(head, device):
-    head.double()
+    head.double().to(device)
     configure_orbital_maps(head)
     try:
         # A scaled map rounded in float32 differs from scaling the rounded
         # CG coefficients in float64, even when device and dtype match again.
-        head.to(device).float().double()
+        head.float().double()
         maps = head._orbital_maps
         assert maps._built_for is None
         maps.prepare(head)
