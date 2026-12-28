@@ -250,3 +250,29 @@ def test_exact_selection_never_rounds_an_integer_into_another_point(tmp_path):
         select_record_sha256(receipt, k_frac=[2**53 + 1, 0, 0], **args)
     with pytest.raises(ValueError, match="fractional k"):
         select_record_sha256(receipt, k_frac=[10**400, 0, 0], **args)
+
+
+def test_periodic_minus_query_and_frozen_zero_are_distinct(tmp_path):
+    from examples.nextham_kpair_fixture import export_fixture
+    from hamgnn.models.nextham.score_receipt import select_record_sha256
+
+    root = tmp_path / "nine"
+    pin = export_fixture(root)
+    frozen = root / "frozen"
+    receipt = frozen / "frames.jsonl"
+    intent = json.loads((frozen / "periodic-1.json").read_bytes())
+    args = dict(frame=dict(intent, schema="nhg-frame-v1"), source=intent, occupied=intent["occupied"],
+                basis_id=intent["basis_id"], label_sha256=intent["label_sha256"],
+                prediction_sha256=intent["prediction_sha256"])
+    original = receipt.read_bytes()
+    expected = json.loads((frozen / "expected.json").read_bytes())["periodic-1"]
+    negated = [-v for v in [.25, 0., 0.]]
+    assert select_record_sha256(receipt, receipt_sha256=pin, k_frac=negated, **args) == expected
+    # Change only the point spelling. Retain the original record digest and pair bytes.
+    bad = tmp_path / "repinned.jsonl"
+    old = b'"k_frac":[-0.25,0.0,0.0]'
+    assert original.count(old) == 1
+    bad.write_bytes(original.replace(old, b'"k_frac":[-0.25,-0.0,-0.0]'))
+    with pytest.raises(ValueError, match="record digest"):
+        select_record_sha256(bad, receipt_sha256=checksum(bad.read_bytes()), k_frac=negated, **args)
+    assert receipt.read_bytes() == original
