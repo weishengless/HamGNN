@@ -16,6 +16,7 @@ from .spectral_diagnostics_io import HERMITIAN_ATOL, KPair, load_kpair, load_sco
 from .spectral_diagnostics_metrics import (
     Levels, TIE_EV, event_report, expand, overlap_ranks, rank_windows,
 )
+from .spectral_diagnostics_reliability import assess_events
 
 __all__ = ["SpectralReference", "diagnose", "diagnose_kpair", "load_kpair", "load_scored_kpair"]
 
@@ -575,6 +576,8 @@ class SpectralReference:
         # Projected inversion and actual occupied Q mass are different events.
         events = event_report(None if edges is None else edges["separation_ev"],
                               None if row["leakage"] is None else row["leakage"]["states"])
+        assess_events(events, self.ref, direct, self.h, pred, self.S,
+                      conditioning["condition_number"], checks)
         comparison = compare_score(self.ref, direct, score_point)
         return dict(events=events, score_comparison=comparison,
                     dimension=self.dim, occupied=self.ref.n, unit="eV",

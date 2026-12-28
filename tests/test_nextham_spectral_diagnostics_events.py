@@ -87,3 +87,140 @@ def test_tied_prediction_can_also_have_a_borderline_projection():
     assert report["events"]["risk_boundary"]["status"] == "boundary_uncertain"
     assert report["events"]["leakage_boundary"]["status"] == "unavailable"
     assert report["events"]["leakage_event"] is None
+
+
+def _small_gap(p, q, t, reverse, bias=0.):
+    s = np.diag([p, q])
+    down = np.diag([-4. * p, 3. * q])
+    a = np.stack([np.diag([-p, q]), down])
+    b = np.stack([np.array([[p * (1. - bias), t], [t, q * (1. + bias)]]), down])
+    return (b, a, s, 2) if reverse else (a, b, s, 2)
+
+
+def _assert_uncertain(result):
+    events = result["events"]
+    for name, arm, raw, width in (
+        ("risk", "risk_boundary", result["edges"]["separation_ev"], 1.e-12),
+        ("leakage", "leakage_boundary", result["rows"]["D0"]["leakage"]["states"] - .5, 1.e-10)
+    ):
+        boundary = events[arm]
+        assert boundary["signed_distance"] == raw and boundary["half_width"] == width
+        assert boundary["status"] == "boundary_uncertain"
+        assert boundary["raw_denominator"] == 1 and boundary["definite_denominator"] == 0
+        evidence = events["reliability"][name]
+        assert evidence["unit"] == boundary["unit"] and evidence["error_estimate"] >= 0.
+        if abs(raw) > width:
+            assert not evidence["reliable_sign"]
+    assert events["projected_risk"] is (events["risk_boundary"]["signed_distance"] <= 0.)
+    assert events["leakage_event"] is (events["leakage_boundary"]["signed_distance"] >= 0.)
+
+
+@pytest.mark.parametrize("p,q", [(1., 1.), (.5, 1.), (1., .5)])
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("t", [1.e-8, 1.e-7])
+def test_projector_conditioning_in_both_pencils(p, q, reverse, t):
+    # After S whitening the up axes are separated by exactly 45 degrees.
+    a, b, s, n = _small_gap(p, q, t, reverse)
+    result = diagnose(a, b, s, occupied=n)
+    _assert_uncertain(result)
+    info = result["events"]["reliability"]
+    narrow = info["reference" if reverse else "prediction"][0]
+    assert abs(narrow["same_spin_gap_ev"] - 2. * t / np.sqrt(p * q)) < 1.e-14
+    assert narrow["sin_theta_estimate"] > 0.
+    assert info["reference"][1]["same_spin_gap_ev"] == pytest.approx(7.)
+
+
+@pytest.mark.parametrize("s", [.25, -.25])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_projector_conditioning_in_unit_diagonal_paos(s, reverse):
+    metric = np.array([[1., s], [s, 1.]])
+    modes = np.array([[1., 1.], [1., -1.]]) / np.sqrt(2.)
+    down = (modes * [-4. * (1. + s), 3. * (1. - s)]) @ modes.T
+    a = np.stack([np.array([[-s, -1.], [-1., -s]]), down])
+    b = np.stack([metric + np.diag([2.**-26, -2.**-26]), down])
+    if reverse:
+        a, b = b, a
+    _assert_uncertain(diagnose(a, b, metric, occupied=2))
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("bias", [-1.e-11, 1.e-11, -2.**-48, 2.**-48])
+def test_small_gap_can_be_definite_on_either_side(reverse, bias):
+    # Exact leakage distance = -bias / (2 hypot(bias, sqrt(2) t)).
+    a, b, s, n = _small_gap(.5, 1., 1.e-8, reverse, bias)
+    ev = diagnose(a, b, s, occupied=n)["events"]
+    assert ev["leakage_event"] is (bias < 0.)
+    assert ev["leakage_boundary"]["status"] == "definite"
+    assert ev["leakage_boundary"]["definite_denominator"] == 1
+    assert ev["reliability"]["leakage"]["reliable_sign"]
+    # Forward separation = 2 bias, reverse separation = 2 bias / hypot(...).
+    borderline = not reverse and abs(2. * bias) <= 1.e-12
+    assert ev["risk_boundary"]["status"] == ("boundary_uncertain" if borderline else "definite")
+    if not borderline:
+        assert ev["projected_risk"] is (bias < 0.)
+
+
+def test_conditioning_does_not_supply_an_undefined_projector():
+    a, b, s, n = _small_gap(.5, 1., 0., False)
+    for ref, pred, expected in ((a, b, "boundary_uncertain"), (b, a, "unavailable")):
+        ev = diagnose(ref, pred, s, occupied=n)["events"]
+        assert ev["risk_boundary"]["status"] == expected
+        assert ev["reliability"]["leakage"]["reliable_sign"] is None
+        assert ev["leakage_boundary"]["status"] == "unavailable"
+        assert ev["leakage_event"] is None
+
+
+def test_small_gap_confusions_exclude_both_sensitive_signs():
+    from examples.nextham_spectral_diagnostics_controls import _evaluate, _summary, _tables
+
+    rows = [_evaluate("sensitive", _small_gap(p, q, 1.e-8, reverse, bias))
+            for p, q in ((.5, 1.), (1., .5)) for reverse in (True, False)
+            for bias in (0., -1.e-5, 1.e-5)]
+    for truth, data in _summary(rows).items():
+        assert data["boundary_uncertain"] == 4 and data["unavailable"] == 0
+        assert data["positive"] == data["negative"] == 4
+        for alarm, numbers in data["definite_counts"].items():
+            assert sum(numbers.values()) == 8
+            assert sum(_tables(rows)[truth][alarm].values()) == 12
+
+
+def test_controls_display_projector_evidence_and_keep_raw_denominators():
+    report = controls()
+    group = report["small_gap"]
+    assert len(group) == 16
+    assert all(row["reliability"]["reference"] and row["reliability"]["prediction"] for row in group)
+    for event, summary in report["small_gap_summary"].items():
+        assert summary["total"] == 16 and summary["boundary_uncertain"] == 12
+        assert summary["definite"] == 4 and summary["unavailable"] == 0
+        assert sum(report["small_gap_counts"][event]["pair"].values()) == 16
+        assert sum(summary["definite_counts"]["pair"].values()) == 4
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_complex_conditioned_projectors_with_a_spectator(reverse):
+    a, b, s, n = _small_gap(.5, 1., 1.e-8, reverse)
+    phase = np.diag([1., 1j])
+
+    def extend(x, value):
+        z = np.zeros((3, 3), dtype=complex)
+        z[:2, :2] = phase @ x @ phase.conj().T
+        z[2, 2] = value
+        return z
+
+    x, y = [np.stack([extend(spin, 8.) for spin in h]) for h in (a, b)]
+    _assert_uncertain(diagnose(x, y, extend(s, 1.), occupied=n))
+
+
+def test_large_gap_in_one_spin_cannot_certify_the_other_spin():
+    # Beyond the small-matrix precision replay, conditioning alone must still
+    # exclude uncertain signs. Retain both correct signs for a finite bias.
+    for bias in (0., -2.e-11, 2.e-11):
+        a, b, s, n = _small_gap(.5, 1., 1.e-8, True, bias)
+        x, y = [np.stack([np.pad(spin, (0, 15)) + np.diag([0.] * 2 + [7.] * 15)
+                          for spin in h]) for h in (a, b)]
+        result = diagnose(x, y, np.diag([.5] + [1.] * 16), occupied=n)
+        if not bias:
+            _assert_uncertain(result)
+        else:
+            for key in ("risk_boundary", "leakage_boundary"):
+                assert result["events"][key]["status"] == "definite"

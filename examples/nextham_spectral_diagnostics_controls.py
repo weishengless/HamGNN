@@ -70,6 +70,7 @@ def _evaluate(name, case):
                 leakage_states=None if leak is None else leak["states"],
                 risk=events["projected_risk"], leak_event=events["leakage_event"],
                 risk_boundary=events["risk_boundary"], leakage_boundary=events["leakage_boundary"],
+                reliability=events["reliability"],
                 narrow=None if edges is None else edges["narrow_separation_ev"] <= 0,
                 pair=pair, mode=mode)
 
@@ -91,6 +92,21 @@ def _boundary_cases():
     tied = np.stack([np.diag([2., 0.]), np.diag([-4., 0.])])
     yield "reference-tie", (tied, h, np.eye(2), 2)
     yield "prediction-tie", (t, tied, np.eye(2), 2)
+
+
+def _small_gap_cases():
+    """Two orientations of the same 45-degree projector, plus signed controls."""
+    for p, q in ((1., 1.), (.5, 1.), (1., .5)):
+        metric = np.diag([p, q])
+        down = np.diag([-4. * p, 3. * q])
+        a = np.stack([np.diag([-p, q]), down])
+        for t in (1.e-8, 1.e-7):
+            biases = (0., -1.e-11, 1.e-11) if p == .5 and t == 1.e-8 else (0.,)
+            for bias in biases:
+                b = np.stack([[[p * (1. - bias), t], [t, q * (1. + bias)]], down])
+                name = f"metric-{p}-{q}-t{t}-bias{bias}"
+                yield name + "-forward", (a, b, metric, 2)
+                yield name + "-reverse", (b, a, metric, 2)
 
 
 def _tables(rows):
@@ -125,7 +141,9 @@ def controls():
     original = [_evaluate(name, case) for name, case in _original_cases()]
     extra = [_evaluate(name, synthetic_case(name)) for name in ("strong-pq", "inverted-qq")]
     boundary = [_evaluate(name, case) for name, case in _boundary_cases()]
+    small = [_evaluate(name, case) for name, case in _small_gap_cases()]
     return dict(original=original, additional=extra, boundary=boundary,
+                small_gap=small, small_gap_counts=_tables(small), small_gap_summary=_summary(small),
                 original_counts=_tables(original), extended_counts=_tables(original + extra),
                 boundary_counts=_tables(boundary), original_summary=_summary(original),
                 extended_summary=_summary(original + extra), boundary_summary=_summary(boundary))
