@@ -355,6 +355,36 @@ Ordered label identity and periodic alignment remain separate requirements.
 The aggregate checks consistent inputs across observations of the same frame.
 Only the paired join checks partner coverage.
 
+#### Integer images at triclinic faces
+
+For a translation of site i by integer row wᵢ, add wᵢ − wⱼ to the stored
+shift for i → j and recompute the Cartesian shift. The comparison key uses
+R + wⱼ − wᵢ in primary-cell representatives, so this translation cancels.
+The raw graph, atom order and file digests still refer to each arm's own
+bytes. Always register both arms independently.
+
+The FP64 fractional solve can put a coordinate just below an integer even
+at an exact face. For the image index alone, check the Cartesian displacement
+of moving each candidate component to its nearest integer. Check the full
+reconstructed position as well. Both checks use the maximum absolute
+component in Bohr. The roundoff allowance is eight times the position
+dtype's machine epsilon times the larger of the maximum absolute cell
+entry and the site's maximum absolute coordinate. This allows for packing,
+a three-term dot product, translation and the solve, with an upper bound of
+the existing 1e-5 Bohr alignment limit. Other components keep their ordinary
+floor. No positions, values or directed shifts in the source are changed.
+The scorer still checks the actual displacement against the label geometry
+and requires the exact directed image set and reverse map.
+
+New registrations use this face check. When an independently pinned R2
+map differs only because the earlier uncorrected floor chose another image,
+the loader requires the exact stored-order digest and a reproduction of the
+old comparison digest. It warns and retains the old pin throughout replay.
+An unreproducible pin fails. A pair with different comparison digests still
+fails, including across versions. Re-register the original verified inputs
+for both arms to compare under the corrected convention. Keep old maps,
+predictions and scores intact.
+
 ### Matrix and spectral outputs
 
 Supply the independent label graph with the same registered geometry and
@@ -516,3 +546,32 @@ second printed pin only for the deliberate negative control
 pair. Its prediction gap is increased by 0.001 eV. The file identity still
 verifies, but an independent solve must reject the scalar even though a
 different part of the spectrum contains a threshold tie.
+
+### Export the 15 additional Γ controls
+
+```bash
+python -m examples.nextham_r3_fixture --output-dir r3-pairs
+```
+
+Use a fresh directory. Capture the two stdout lines labelled
+`double_receipt_sha256` and `events_receipt_sha256` outside the incoming
+pairs. Each of `double/` and `events/` contains its own `frozen/frames.jsonl`,
+producer intents, `frozen/expected.json` and `incoming/<frame>/k0000.json`
+with a sibling NPZ. Supply the pin for that cohort and the corresponding
+intent to the independent reader. The digest-only route verifies identity.
+A scalar comparison requires a second solve and the frozen score.
+
+* `doublelink1` through `doublelink10` use ten successive QR rotations from
+  seed 110. At N = 2 the central 2e-9 eV spacing has two neighbours at
+  τ = 1e-8 eV. Their computed order may differ across solvers. Inspect
+  `double/frozen/classifications.json` for each adjacent spacing, its
+  signed distance to τ, the raw up ranges, the nullable margin and both
+  endpoints of the τ ± 1e-12 eV bracket. These are producer diagnostics.
+  No link is adjusted and no field is added to a v1 sidecar.
+* `unit0` and `unit1` use unit-diagonal overlaps with off-diagonals ±0.25.
+  The analytic projected separation is zero and occupied leakage is
+  0.5 states at N = 2. Scalar agreement alone cannot verify the projectors.
+* `d5angle0`, `d5angle5` and `d5angle25` use the same nonorthogonal
+  two-orbital pencils under three rotations. The joint filling is N = 1
+  and the direct gap is 2 + 1e-8 eV. The independent reader tests the
+  hybrid operators separately.
