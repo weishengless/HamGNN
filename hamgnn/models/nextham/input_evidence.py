@@ -10,13 +10,14 @@ from io import BytesIO
 from pathlib import Path
 from types import MappingProxyType
 from typing import Optional
+import warnings
 
 import numpy as np
 import torch
 
 from ..overlap_reference import _check_unit, _graph_unit, _tensor, _working_unit
 from .a14 import preflight_a14
-from .geometry import FIELDS, atom_ids, masks, validated_geometry
+from .geometry import FIELDS, POSITION_ATOL, atom_ids, masks, validated_geometry
 from .records import (array_digest, check_graph_identity, checked_sha256, frame_fields, identifier,
                       pinned_bytes, record_digest, source_fields, strict_json)
 
@@ -37,14 +38,34 @@ def atom_order_digest(graph):
                              slots=_array(graph.reference_orbitals)))
 
 
-def _canonical_reference(data, ids, order, reference):
+def _primary_images(data, *, legacy_floor=False):
+    """Return integer cell indices without changing any stored positions."""
+    cell, pos = data.cell.double(), data.pos.double()
+    frac = torch.linalg.solve(cell.T, pos.T).T
+    if legacy_floor:
+        return frac.floor().long()
+
+    # A point on a triclinic face can land one ulp below it after packing
+    # and solving. Allow a few rounding steps for a 3-term dot product,
+    # translation and solve, capped by the scorer's Cartesian gate.
+    scale = torch.maximum(cell.abs().amax(), pos.abs().amax(dim=1, keepdim=True))
+    budget = (8 * torch.finfo(data.pos.dtype).eps * scale).clamp_max(POSITION_ATOL)
+    nearest = frac.round()
+    distance = (frac - nearest).abs() * cell.abs().amax(dim=1)
+    # Test each face separately, then check the combined reconstruction.
+    # Ordinary fractional coordinates keep their floor, even in skew cells.
+    candidate = torch.where(distance <= budget, nearest, frac)
+    residual = (candidate @ cell - pos).abs().amax(dim=1, keepdim=True)
+    return torch.where(residual <= budget, candidate, frac).floor().long()
+
+
+def _canonical_reference(data, ids, order, reference, *, legacy_floor=False):
     """Bind active H0/Sg entries to stable sites and directed periodic images."""
     i, j = data.edge_index
     shift = data.cell_shift.long()
     if "cell" in data:
         # Express images relative to representatives in the primary cell.
-        frac = torch.linalg.solve(data.cell.double().T, data.pos.double().T).T
-        wraps = frac.floor().long()
+        wraps = _primary_images(data, legacy_floor=legacy_floor)
         shift = shift + wraps[j] - wraps[i]
     keys = torch.cat((ids[data.edge_index].T, shift), dim=1).numpy()
     edges = np.lexsort(keys.T[::-1])
@@ -75,6 +96,10 @@ def _canonical_reference(data, ids, order, reference):
 
 def input_fingerprints(graph, signed_moments):
     """Compute source-order and comparison digests on registered inputs."""
+    return _fingerprints(graph, signed_moments)
+
+
+def _fingerprints(graph, signed_moments, *, replay=None):
     unit = _working_unit(graph)
     geometry = validated_geometry(graph)
     ids = atom_ids(graph)
@@ -86,9 +111,19 @@ def input_fingerprints(graph, signed_moments):
     reference = {k: _array(_tensor(graph, k)) for k in ("Hon0", "Hoff0", "Sgon", "Sgoff")}
     reference.update({k: geometry[k] for k in (*FIELDS, "cell") if k in geometry})
     reference["unit"] = np.frombuffer(unit.encode("ascii"), dtype=np.uint8)
+    stored = array_digest(reference)
+    canonical = _canonical_reference(geometry, ids, order, reference)
+    # Replay only an exact R2 digest over the same source-order bytes. Retain
+    # the original identity throughout prediction and scoring, never upgrade it.
+    if (replay is not None and replay["h0_sg_sha256"] == stored
+            and _REFERENCE in replay and replay[_REFERENCE] != canonical
+            and replay[_REFERENCE] == _canonical_reference(geometry, ids, order, reference,
+                                                          legacy_floor=True)):
+        warnings.warn("Replaying the registered R2 floor digest. Register both arms afresh "
+                      "for corrected image comparison.", RuntimeWarning, stacklevel=2)
+        canonical = replay[_REFERENCE]
     return dict(atom_order_sha256=atom_order_digest(graph),
-                h0_sg_sha256=array_digest(reference),
-                canonical_h0_sg_sha256=_canonical_reference(geometry, ids, order, reference),
+                h0_sg_sha256=stored, canonical_h0_sg_sha256=canonical,
                 signed_moments_sha256=array_digest(dict(atom_ids=ids.numpy()[order],
                                                          signed=moments.astype(np.float64)[order])))
 
@@ -141,7 +176,7 @@ class CheckedInputs:
         check_graph_identity(graph, frame)
         proof = dict(self.pins)
         validate_evidence(proof, frame)
-        actual = input_fingerprints(graph, self.moments if moments is None else moments)
+        actual = _fingerprints(graph, self.moments if moments is None else moments, replay=proof)
         if _REFERENCE not in proof:
             del actual[_REFERENCE]
         for name, digest in actual.items():

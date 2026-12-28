@@ -14,12 +14,37 @@ from test_nextham_inference_evidence import inputs, registered, sha
 from test_nextham_inference_io import FRAME, R2, store
 
 
-def arm(root, model, change=None):
+def set_cell(root, row, g, cell, site):
+    with np.load(root / "l.npz", allow_pickle=True) as archive:
+        labels = archive["graph"].item()[0]
+    for graph in (g, labels):
+        graph.cell = cell[None]
+        graph.pos = graph.pos.to(cell)
+        graph.pos[graph.atom_ids == 31] = site @ cell
+        graph.nbr_shift = graph.cell_shift.to(cell) @ cell
+    np.savez(root / "l.npz", graph={0: labels})
+    row["labels_sha256"] = sha(root / "l.npz")
+
+
+def wrap_sites(g, w):
+    cell = g.cell[0]
+    i, j = g.edge_index
+    g.pos += w.to(cell) @ cell
+    g.cell_shift += w[i] - w[j]
+    g.nbr_shift = g.cell_shift.to(cell) @ cell
+
+
+def arm(root, model, change=None, *, cell=None, site=None, wraps=None):
     root.mkdir()
     row, h = inputs(root, permute=change == "permute")
     source = dict(R2, model_id=model, checkpoint_id="frozen-" + model)
     with np.load(root / "g.npz", allow_pickle=True) as archive:
         g = archive["graph"].item()[0]
+    if cell is not None:
+        set_cell(root, row, g, cell, site)
+    if wraps is not None:
+        # inputs(permute=True) reverses the two stable atom IDs.
+        wrap_sites(g, wraps.flip(0) if change == "permute" else wraps)
     # Hold external physical H and all labels fixed. The independent H0 has one channel.
     g.Hon0 = g.Hon0[:, 0].double()
     if change == "h0":
@@ -31,14 +56,18 @@ def arm(root, model, change=None):
         g.Hoff0 = g.Hoff0[[2, 3, 0, 1]]
     elif change == "unit":
         g.reference_unit = "eV"
+    elif change == "moments":
+        np.save(root / "m.npy", -np.load(root / "m.npy"))
+        row["moments_sha256"] = sha(root / "m.npy")
+    elif change == "wrong-image":
+        g.cell_shift[2:, 2] += torch.tensor([1, -1])
+        g.nbr_shift = g.cell_shift.to(g.cell) @ g.cell[0]
     elif change == "padding":
         g.Hon0[0, 2] = 40.  # Padded slot of the first atom
     elif change == "wrap":
-        shift = torch.tensor([[0, 0, 0], [1, 0, 0]])
-        i, j = g.edge_index
-        g.pos += shift.float() @ g.cell[0]
-        g.cell_shift += shift[i] - shift[j]
-        g.nbr_shift = g.cell_shift.float() @ g.cell[0]
+        wrap_sites(g, torch.tensor([[0, 0, 0], [1, 0, 0]]))
+    elif change == "noninteger":
+        g.pos[0, 0] += 1.1e-5
     elif change == "permute":
         order = torch.tensor([3, 1, 0, 2])
         g.edge_index = g.edge_index[:, order]
@@ -55,18 +84,21 @@ def arm(root, model, change=None):
     packet = files.load_inputs(FRAME)
     path = root / "f0.json"
     store(path, packet.graph, h, source=source, inputs=packet)
-    result = score_prediction(path, files.load_labels(FRAME), frame=FRAME)
+    options = {} if cell is None else dict(occupied=51, kpoints=[[.173, 0., 0.]], strict_spectrum=True)
+    result = score_prediction(path, files.load_labels(FRAME), frame=FRAME, **options)
     assert result["input_status"] == "pinned"
     assert result["matrix"]["all"]["both"]["mae_ev"] == 0.
     return result, files
 
 
-@pytest.mark.parametrize("change", ["h0", "sg", "image", "unit", "padding", "wrap", "permute", "legacy"])
+@pytest.mark.parametrize("change", ["h0", "sg", "image", "unit", "moments", "padding", "wrap",
+                                    "permute", "legacy"])
 def test_independent_registered_inputs(tmp_path, change):
     a, left = arm(tmp_path / "a", "r2", "legacy" if change == "legacy" else None)
     b, right = arm(tmp_path / "b", "nextham4", change)
-    for key in ("label_sha256", "basis_id", "frame_id", "seed_id", "signed_moments_sha256"):
+    for key in ("label_sha256", "basis_id", "frame_id", "seed_id"):
         assert a[key] == b[key]
+    assert (a["signed_moments_sha256"] != b["signed_moments_sha256"]) == (change == "moments")
 
     def registration(row):
         return {"r2": left, "nextham4": right}[row["model_id"]]
@@ -85,11 +117,12 @@ def test_independent_registered_inputs(tmp_path, change):
             with pytest.raises(ValueError, match="registration"):
                 reduce([a, b], registration_for=lambda row: left)
         else:
-            with pytest.raises(ValueError, match="H0/Sg|identity"):
+            with pytest.raises(ValueError, match="H0/Sg|identity|magnetic"):
                 reduce([a, b])
-            with pytest.raises(ValueError, match="H0/Sg|identity"):
+            with pytest.raises(ValueError, match="H0/Sg|identity|magnetic"):
                 reduce([a, b], registration_for=registration)
-            forged = dict(b, canonical_h0_sg_sha256=a["canonical_h0_sg_sha256"])
+            forged = dict(b, canonical_h0_sg_sha256=a["canonical_h0_sg_sha256"],
+                          signed_moments_sha256=a["signed_moments_sha256"])
             with pytest.raises(ValueError, match="registration"):
                 reduce([a, forged], registration_for=registration)
 
@@ -136,3 +169,106 @@ def test_one_map_and_two_sources_can_still_be_paired(tmp_path, monkeypatch):
     assert json.loads((tmp_path / "out/pairs.jsonl").read_text())["input_check"] == "registered"
     groups = json.loads((tmp_path / "out/summary.json").read_text())
     assert len(groups) == 2 and all(g["input_check"] == "registered" for g in groups)
+
+
+_TRICLINIC = [[16, 1, 1], [1, 32, 3], [4, 4, 32]]
+_ORTHOGONAL = [[16, 0, 0], [0, 32, 0], [0, 0, 32]]
+_SINGLE = [[0, 0, 1], [0, 0, 0]]
+_MULTI = [[-2, 1, -3], [1, -1, 2]]
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize("cell,site,wraps,permute", [
+    (_ORTHOGONAL, [0., 0., 0.], _SINGLE, False),
+    (_TRICLINIC, [0., 0., 0.], _SINGLE, False),
+    (_TRICLINIC, [0., 0., 0.], _MULTI, True),
+    (_TRICLINIC, [.213, .14, 0.], _SINGLE, True),
+    (_TRICLINIC, [.213, .14, 0.], _MULTI, False),
+    (_TRICLINIC, [.213, .14, 2.e-4], _MULTI, True),
+    (_TRICLINIC, [.213, .14, -2.e-4], _MULTI, True),
+])
+def test_equivalent_images_match_after_independent_registration(tmp_path, dtype, cell, site, wraps, permute):
+    options = dict(cell=torch.tensor(cell, dtype=dtype), site=torch.tensor(site, dtype=dtype))
+    a, left = arm(tmp_path / "a", "r2", **options)
+    b, right = arm(tmp_path / "b", "nextham4", "permute" if permute else None,
+                   wraps=torch.tensor(wraps), **options)
+    assert left.pins["h0_sg_sha256"] != right.pins["h0_sg_sha256"]
+    assert left.pins["input_map_sha256"] != right.pins["input_map_sha256"]
+    assert a["seed_id"] == b["seed_id"] == "B1"
+    assert a["spectrum"]["occupied"] == 51 and a["spectrum"]["points"][0]["k_frac"] == [.173, 0., 0.]
+    for key in ("label_sha256", "basis_id", "frame_id", "spectrum", "signed_moments_sha256",
+                "canonical_h0_sg_sha256"):
+        assert a[key] == b[key], key
+
+    def registration(row):
+        return {"r2": left, "nextham4": right}[row["model_id"]]
+
+    for reduce, count in ((pair_scores, 1), (aggregate_scores, 2)):
+        result = reduce([a, b], registration_for=registration)
+        assert len(result) == count and all(r["input_check"] == "registered" for r in result)
+
+
+@pytest.mark.parametrize("change,error", [("wrong-image", "periodic images"), ("noninteger", "lattice wrap")])
+def test_exact_images_and_cartesian_gate_remain_required(tmp_path, change, error):
+    with pytest.raises(ValueError, match=error):
+        arm(tmp_path / "bad", "r2", change, cell=torch.tensor(_TRICLINIC, dtype=torch.double),
+            site=torch.zeros(3, dtype=torch.double), wraps=torch.tensor(_SINGLE))
+
+
+@pytest.mark.parametrize("dtype,offset", [(torch.float32, 5.e-7), (torch.float64, 1.e-9)])
+def test_resolved_positions_on_opposite_sides_keep_distinct_images(tmp_path, dtype, offset):
+    row, _ = inputs(tmp_path)
+    packet = registered(tmp_path, row).load_inputs(FRAME)
+    g = packet.graph
+    cell = torch.tensor(_TRICLINIC, dtype=dtype)
+    g.cell = cell[None]
+    g.nbr_shift = g.cell_shift.to(cell) @ cell
+    g.pos = g.pos.to(cell)
+
+    def identity(z):
+        g.pos[0] = torch.tensor([.213, .14, z], dtype=dtype) @ cell
+        return input_fingerprints(g, packet.moments)["canonical_h0_sg_sha256"]
+
+    # Keep the integer image keys fixed to distinguish a real crossing.
+    assert identity(-offset) == identity(-.25)
+    assert identity(offset) == identity(.25)
+    assert identity(-offset) != identity(offset)
+
+
+def test_replay_exact_legacy_floor_without_rewriting_the_pin(tmp_path, monkeypatch):
+    row, h = inputs(tmp_path)
+    packet = registered(tmp_path, row).load_inputs(FRAME)
+    g = packet.graph
+    w = torch.tensor(_SINGLE)
+    i, j = g.edge_index
+    g.cell_shift += w[i] - w[j]
+    g.nbr_shift = g.cell_shift.to(g.cell) @ g.cell[0]
+    # The R2 floor on the low side of 1 uses the same keys as the interior of cell 0.
+    g.pos[0] = .75 * g.cell[0, 2]
+    legacy = input_fingerprints(g, packet.moments)["canonical_h0_sg_sha256"]
+    g.pos[0] = g.cell[0, 2]
+    np.savez(tmp_path / "g.npz", graph={0: g})
+
+    solve = torch.linalg.solve
+
+    def just_below(a, b):
+        result = solve(a, b)
+        if result.shape == (3, 2) and result[2, 0] == 1.:
+            result[2, 0] = torch.nextafter(result[2, 0], result.new_tensor(0.))
+        return result
+
+    monkeypatch.setattr(torch.linalg, "solve", just_below)
+    corrected = input_fingerprints(g, packet.moments)
+    assert corrected["canonical_h0_sg_sha256"] == row["canonical_h0_sg_sha256"] != legacy
+    row.update(graph_sha256=sha(tmp_path / "g.npz"), **corrected)
+    row["canonical_h0_sg_sha256"] = legacy
+    files = registered(tmp_path, row)
+    path = tmp_path / "p.json"
+    with pytest.warns(RuntimeWarning, match="R2 floor"):
+        old = files.load_inputs(FRAME)
+        store(path, old.graph, h, inputs=old)
+    score = score_prediction(path, files.load_labels(FRAME), frame=FRAME)
+    assert score["canonical_h0_sg_sha256"] == legacy
+    assert score["input_map_sha256"] == files.pins["input_map_sha256"]
+    with pytest.raises(ValueError, match="canonical_h0_sg_sha256"):
+        registered(tmp_path, dict(row, canonical_h0_sg_sha256="f"*64)).load_inputs(FRAME)

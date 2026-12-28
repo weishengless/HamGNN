@@ -10,6 +10,7 @@ import torch
 from ...utils.constants import au2ang
 from ..overlap_reference import _graph_unit, _tensor
 from .band_edges import band_edges
+from .geometry import POSITION_ATOL
 from .input_evidence import CheckedLabels, comparison_identity
 from .prediction_io import basis_id, physical_blocks_ev, physical_geometry, read_prediction, write_kpair
 from .reciprocal import assemble_pair
@@ -17,10 +18,6 @@ from .records import (array_digest, check_graph_identity, fractional_point,
                       frame_fields, source_fields)
 from .score_receipt import check_export_tolerance
 from .subspace import SubspaceReference
-
-
-# Bohr. Allow rounding a wrapped packed FP32 position, never a nearest-site match.
-_POSITION_ATOL = 1.e-5
 
 
 def _aligned(prediction, labels):
@@ -48,7 +45,7 @@ def _aligned(prediction, labels):
             raise ValueError("cell mismatch")
         wrap = torch.linalg.solve(cell.T, delta.T).T.round().long()
         delta -= wrap.double() @ cell
-    if delta.abs().max() > _POSITION_ATOL:
+    if delta.abs().max() > POSITION_ATOL:
         raise ValueError("atomic positions differ beyond a verified lattice wrap")
     i, j = p.edge_index
     shift = p.cell_shift + wrap[j] - wrap[i]

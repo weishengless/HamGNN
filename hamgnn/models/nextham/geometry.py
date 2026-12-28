@@ -9,6 +9,9 @@ from ..overlap_reference import _check_block_partitions, _pairs, _tensor
 FIELDS = ("z", "pos", "edge_index", "inv_edge_idx", "cell_shift", "nbr_shift",
           "reference_orbitals")
 
+# Bohr. Allow roundoff in wrapped FP32 coordinates, never a nearest-site match.
+POSITION_ATOL = 1.e-5
+
 
 def geometry_only(graph):
     """Select one OpenMX structure, without copying or consulting label fields."""
