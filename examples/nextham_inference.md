@@ -368,10 +368,15 @@ stay within 1e-5 Bohr.
 Independent FP32 positions near a cell face can pass these checks yet
 fall on opposite sides of a primary-cell rounding boundary. For registered
 comparisons the additional digest uses integer shifts only. In each connected
-component, start at the smallest stable atom ID. Visit neighbours in stable
-ID order and use the lexicographically first image when assigning a new
-site. Set the root offset to zero and assign tⱼ = tᵢ − R on each discovery
-edge. Hash **all** directed images as (IDᵢ, IDⱼ, R + tⱼ − tᵢ), with the same
+component, set the offset of the site with the smallest stable atom ID
+to zero and push it onto a last-in, first-out stack. Pop site i and scan
+all its outgoing neighbours in increasing stable ID order. For each
+unassigned neighbour j, take the lexicographically first image R of
+i → j, assign tⱼ = tᵢ − R immediately and push j onto the stack. Keep
+that first assignment. Finish scanning i before popping the next site.
+Repeat until the stack is empty.
+
+Hash **all** directed images as (IDᵢ, IDⱼ, R + tⱼ − tᵢ), with the same
 active blocks, units and slots as before. A wrap adds the same vector to
 all images of an ordered pair, preserving their order. The offsets then
 change by wᵢ minus the root translation. These changes cancel on every
