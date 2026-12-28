@@ -80,6 +80,7 @@ class _Checks(dict):
         if original:
             self.check("original_pencil_residual", defect, label=name)
             self.check("original_pencil_S_orthogonality", orth, label=name)
+        return defect, orth
 
     def solve(self, name, h):
         if h.size(-1) == 0:
@@ -160,11 +161,12 @@ def _shares(matrix, n, checks):
     return dict(squared_frobenius=total, LL=ll, LR_RL=lr + rl, RR=rr)
 
 
-def _hermitian_form(product, checks):
+def _hermitian_form(product, checks, *, family="restriction", label=""):
     """Evaluate ½(〈u,Hv〉 + 〈Hu,v〉) for a checked Hermitian operator."""
-    checks.check("restriction_non_hermiticity_ev", _peak(product - product.mH))
-    form = .5 * (product + product.mH)
-    checks.check("restriction_assembly_ev", _peak(form - product))
+    skew = _peak(product - product.mH)
+    checks.check(family + "_non_hermiticity_ev", skew, label=label)
+    form = .5 * (product + product.mH) if skew else product
+    checks.check(family + "_assembly_ev", _peak(form - product) if skew else 0., label=label)
     return form
 
 
@@ -304,7 +306,10 @@ class SpectralReference:
         basis = self.lowdin if lowdin else self.u
         dual = self.v * self.root if lowdin else self.su
         h = dual @ (operator @ dual.mH)
-        checks.eigenpairs(name, h, e, basis @ z, self.S)
+        residual, orth = checks.eigenpairs(name, h, e, basis @ z, self.S)
+        if lowdin:
+            checks.check("D5_hybrid_residual", residual, label=name)
+            checks.check("D5_hybrid_S_orthogonality", orth, label=name)
 
     def _parts(self, error_parts, delta, checks):
         if error_parts is None:
@@ -477,6 +482,10 @@ class SpectralReference:
                                 else (reference, predicted))
                 operator = outer.clone()
                 operator[:, keep, keep] = inner[:, keep, keep]
+                # Masking can leave a tiny block dominated by rounding skew.
+                # Audit the assembled form first, then use the very same
+                # Hermitian operator in the solve and the physical backcheck.
+                operator = _hermitian_form(operator, checks, family="D5", label=name)
                 e, z = checks.solve(name, operator)
                 self._physical_check(name, operator, e, z, checks, lowdin=True)
                 _, rows[name] = self._row(e, self.rotation.mH @ z, checks)
