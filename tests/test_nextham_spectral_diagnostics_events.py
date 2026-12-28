@@ -224,3 +224,43 @@ def test_large_gap_in_one_spin_cannot_certify_the_other_spin():
         else:
             for key in ("risk_boundary", "leakage_boundary"):
                 assert result["events"][key]["status"] == "definite"
+
+
+def _common_level(j, sign, *, orthogonal=False, offset=0.):
+    x = np.array([[0., 1.], [1., 0.]])
+    s = 1. - 2.**-j
+    metric = np.eye(2) if orthogonal else np.eye(2) + s * x
+    split = sign * (metric @ x)
+    coupling = 2.**-18 / np.sqrt(1. - s * s) if orthogonal else 2.**-18
+    ref = np.stack([8. * metric + split] * 2)
+    pred = np.stack([8. * metric + coupling * np.diag([1., -1.]) + offset * split,
+                     8. * metric + 2.**-10 * split])
+    return diagnose(ref, pred, metric, occupied=2)
+
+
+@pytest.mark.parametrize("j", [12, 16])
+@pytest.mark.parametrize("sign", [-1, 1])
+@pytest.mark.parametrize("orthogonal", [False, True])
+def test_projection_error_at_nonzero_common_level(j, sign, orthogonal):
+    # The S-normalized symmetric/antisymmetric modes have reference
+    # energies 7 and 9. Both projected up edges are exactly 8 eV.
+    result = _common_level(j, sign, orthogonal=orthogonal)
+    _assert_uncertain(result)
+    info = result["events"]["reliability"]["risk"]
+    assert info["projection_error_ev"] > 0.
+    assert info["error_estimate"] == info["rotation_error_ev"] + info["projection_error_ev"]
+    if abs(result["edges"]["separation_ev"]) > 1.e-12:
+        assert info["method"] == "mpmath_80"
+        assert abs(info["replay_distance"]) <= 1.e-12
+
+
+@pytest.mark.parametrize("j", [12, 16])
+@pytest.mark.parametrize("sign", [-1, 1])
+@pytest.mark.parametrize("offset", [-2.**-10, 2.**-10])
+def test_metric_conditioning_does_not_hide_resolved_inversion(j, sign, offset):
+    # Match the down splitting. The projected edges now differ by twice the signed offset.
+    ev = _common_level(j, sign, offset=offset)["events"]
+    assert ev["risk_boundary"]["status"] == "definite"
+    assert ev["risk_boundary"]["definite_denominator"] == 1
+    assert ev["projected_risk"] is (offset < 0.)
+    assert ev["reliability"]["risk"]["reliable_sign"]

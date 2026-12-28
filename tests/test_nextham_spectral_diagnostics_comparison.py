@@ -378,3 +378,97 @@ def test_only_a_numerically_consistent_order_reversal_supplies_evidence(tmp_path
     assert info["replay"]["raw"]["up"] == [0, 1]
     assert info["added_state"] is (expected == "boundary_uncertain")
     assert cmp["status"] == expected
+
+
+def _persistent_ties(offset, draws):
+    rng = np.random.default_rng(110)
+    tied = -TAU - offset
+    levels = ([tied, 0., 2.e-9, 2.], [tied, 2.e-9 + TAU + 3 * offset, 3., 4.])
+    for _ in range(draws):
+        q = np.linalg.qr(rng.normal(size=(4, 4)))[0]
+        h = np.stack([q @ np.diag(e) @ q.T for e in levels])
+        yield (h + h.transpose(0, 2, 1)) * .5
+
+
+def test_persistent_ties_in_verified_pencils(tmp_path):
+    for i, h in enumerate(_persistent_ties(0., 50)):
+        folder = tmp_path / str(i)
+        folder.mkdir()
+        pair = _read(folder, h, n=3)
+        report = diagnose_kpair(pair)
+        cmp = report["score_comparison"]
+        assert pair.verified and cmp["status"] == "boundary_uncertain"
+        assert set(cmp["affected_decisions"]) == {"reference_up", "prediction_up", "margin_available"}
+        assert report["rows"]["D0"]["spin_up_range"] == cmp["consumer"]["prediction_up"]
+        for arm in ("reference", "prediction"):
+            ctx = cmp[arm]
+            assert ctx["lower"]["up"] == [2, 2] and ctx["upper"]["up"] == [1, 3]
+            assert not ctx["raw"]["projector_unique"]
+            assert ctx["link_order"]["replay_consistent"]
+            assert ctx["link_order"]["replay"]["raw"]["up"] == cmp["producer"][arm + "_up"]
+
+
+@pytest.mark.parametrize("proposed,status", [([1, 2], "mismatch"), ([2, 3], "boundary_uncertain")])
+def test_persistent_pair_cannot_reverse_separated_links(tmp_path, proposed, status):
+    h = next(_persistent_ties(2.e-13, 1))
+    pair = _read(tmp_path, h, n=3, changes=dict(reference_up=proposed, margin_ev=None))
+    cmp = diagnose_kpair(pair)["score_comparison"]
+    assert not cmp["reference"]["link_order"]["unresolved"]
+    assert cmp["status"] == cmp["checks"]["reference_up"]["status"] == status
+
+
+def test_observed_inversion_allows_a_swap_inside_the_persistent_pair(tmp_path, monkeypatch):
+    from hamgnn.models.nextham import spectral_diagnostics_comparison as comparison
+
+    # Force the two solver roundings without depending on a particular QR draw.
+    r = 2.e-16
+    h = _diagonal([-TAU + r, 0., 2.e-9, 2.], [-TAU - r, 2.e-9 + TAU - 2 * r, 3., 4.])
+    pair = _read(tmp_path, h, n=3, changes=dict(reference_up=[2, 3], margin_ev=None))
+    replay = np.array([[-TAU - r, 0., 2.e-9, 2.], [-TAU + r, 2.e-9 + TAU + r, 3., 4.]])
+    monkeypatch.setattr(comparison, "_eigenvalues_only",
+                        lambda a, s, n: comparison.Levels(replay, n))
+    cmp = diagnose_kpair(pair)["score_comparison"]
+    assert cmp["reference"]["link_order"]["added_state"]
+    assert cmp["consumer"]["reference_up"] == [1, 3]
+    assert cmp["status"] == "boundary_uncertain"
+
+
+@pytest.mark.parametrize("split_in", ["neither", "direct", "replay", "both"])
+def test_spin_multiplicity_required_at_every_possible_cut(split_in):
+    from hamgnn.models.nextham.spectral_diagnostics_comparison import (
+        Levels, TIE_BAND_EV, _same_spin_blocks,
+    )
+
+    low = TAU - TIE_BAND_EV
+    # The two orders have the same total up count. A gap just above the
+    # inclusive lower endpoint in either spectrum forbids the swap.
+    split = np.nextafter(low, np.inf)
+    a = split if split_in in ("direct", "both") else low
+    b = split if split_in in ("replay", "both") else low
+    direct = Levels(np.array([[0., 2.], [a, 3.]]), 1)
+    replay = Levels(np.array([[b, 2.], [0., 3.]]), 1)
+    assert _same_spin_blocks(direct, replay, 0, 2, low) == (split_in == "neither")
+    assert not _same_spin_blocks(direct, replay, 0, 1, low)
+    assert not _same_spin_blocks(direct, replay, 1, 2, low)
+
+
+def test_replay_cannot_move_spin_between_persistent_blocks(tmp_path, monkeypatch):
+    from hamgnn.models.nextham import spectral_diagnostics_comparison as comparison
+
+    # Both endpoint ranges are identical and a remote high level makes the
+    # normwise energy test insufficient. The first pair changed from one up
+    # to two up, which must still invalidate the witness.
+    r = 2.e-16
+    h = _diagonal([-TAU + r, 0., 2.e-9, 2.**22], [-TAU - r, 2.e-9 + TAU - 2 * r, 3., 4.])
+    pair = _read(tmp_path, h, n=3, changes=dict(reference_up=[2, 3], margin_ev=None))
+    replay = comparison.Levels(np.array([[-TAU - r, -TAU + r, 2.e-9 + TAU + r, 2.**22],
+                                         [0., 2.e-9, 3., 4.]]), 3)
+    monkeypatch.setattr(comparison, "_eigenvalues_only", lambda a, s, n: replay)
+    cmp = diagnose_kpair(pair)["score_comparison"]
+    context = cmp["reference"]
+    info = context["link_order"]
+    assert info["max_level_difference_ev"] <= info["order_error_estimate_ev"] / 4
+    for k in ("lower", "upper"):
+        assert context[k] == comparison.filling_bracket(replay)[0][k]
+    assert not info["replay_consistent"] and not info["added_state"]
+    assert cmp["status"] == "mismatch" and "reference_up" in cmp["mismatches"]

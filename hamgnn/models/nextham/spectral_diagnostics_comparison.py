@@ -50,6 +50,22 @@ def _eigenvalues_only(h, s, n):
     return Levels(torch.linalg.eigvalsh(white).numpy(), n)
 
 
+def _same_spin_blocks(direct, replay, start, stop, low):
+    """Allow permutations only within clusters tied throughout both sweeps."""
+    ranks = slice(start, stop)
+    # Either spectrum can separate a pair at the lower endpoint. Compare
+    # cumulative spin counts there and at both outer edges of the interval.
+    direct_gaps = np.diff(direct.joint[ranks])
+    replay_gaps = np.diff(replay.joint[ranks])
+    cuts = np.r_[(direct_gaps > low) | (replay_gaps > low), True]
+
+    def counts(levels):
+        return np.cumsum(levels.order[ranks] < levels.dim)[cuts]
+
+    return (direct.up_to(start) == replay.up_to(start)
+            and np.array_equal(counts(direct), counts(replay)))
+
+
 def _link_order(levels, context, states, h, s, condition):
     """Add at most one witnessed joint state when local links can exchange order."""
     low, high = TIE_EV - TIE_BAND_EV, TIE_EV + TIE_BAND_EV
@@ -72,13 +88,11 @@ def _link_order(levels, context, states, h, s, condition):
     info["replay"] = dict(solver="eigvalsh", raw=witness["raw"], links=witness["links"])
     delta = float(np.max(np.abs(replay.energies - levels.energies)))
     info["max_level_difference_ev"] = delta
-    # Match local ranks, spin order and both bracket endpoints. An unrelated
+    # Match local ranks, spin blocks and both bracket endpoints. An unrelated
     # tie must not supply an interval missing from the direct sweep.
     start = context["links"][0]["lower_rank"] - 1
     stop = context["links"][-1]["lower_rank"] + 1
-    ranks = slice(start, stop)
-    same_spins = np.array_equal(levels.order[ranks] < levels.dim, replay.order[ranks] < levels.dim)
-    consistent = (delta <= eta and same_spins and levels.up_to(start) == replay.up_to(start)
+    consistent = (delta <= eta and _same_spin_blocks(levels, replay, start, stop, low)
                   and [v["lower_rank"] for v in context["links"]]
                   == [v["lower_rank"] for v in witness["links"]]
                   and all(context[k] == witness[k] for k in ("lower", "upper")))

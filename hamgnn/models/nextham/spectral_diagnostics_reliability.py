@@ -103,15 +103,22 @@ def assess_events(events, ref, pred, h_ref, h_pred, metric, condition, checks):
     relative = d * (condition * max(rounding, 2 * checks["original_pencil_residual"])
                     + checks["original_pencil_S_orthogonality"])
     left, right = _projectors(ref, relative), _projectors(pred, relative)
-    errors = _event_errors(left, right, pred)
+    rotation, leakage = _event_errors(left, right, pred)
+    # The width bounds rotation only. A common c S contributes c U†SU,
+    # so normalization and projection errors scale with the native |E|.
+    # Charge the existing relative error scale once for each edge.
+    projection = None if left is None else 2. * relative * float(np.max(np.abs(pred.energies)))
+    risk = None if rotation is None else rotation + projection
     evidence = dict(reference=left, prediction=right, relative_error_estimate=relative)
     replay = None
     exact = None
-    for i, (name, error) in enumerate(zip(("risk", "leakage"), errors)):
+    for i, (name, error) in enumerate((("risk", risk), ("leakage", leakage))):
         boundary = events[name + "_boundary"]
         distance, width = boundary["signed_distance"], boundary["half_width"]
         audit = dict(unit=boundary["unit"], error_estimate=error, reliable_sign=None,
                      method="unavailable", replay_distance=None)
+        if name == "risk":
+            audit.update(rotation_error_ev=rotation, projection_error_ev=projection)
         evidence[name] = audit
         if distance is None:
             continue

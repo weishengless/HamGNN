@@ -210,9 +210,14 @@ No link outside the original bracket can switch to justify a new state.
 
 The replay reports its raw result, local spacings and signed distances.
 A new range must occur together with its projector decision at τ in that
-replay. It also requires consistent level differences (≤ η), local ranks
-and spin order, unchanged bracket endpoints and a witnessed inversion
-within 4η. See `replay_consistent` and `added_state`. For distinct links
+replay. It also requires consistent level differences (≤ η), aligned
+local ranks, unchanged bracket endpoints and a witnessed inversion
+within 4η. Opposite spins may exchange ranks inside a block that stays
+tied throughout **both** sweeps. Compare cumulative up counts at both
+outer edges and at every internal cut where either spacing exceeds
+τ − 10⁻¹² eV. This preserves spin multiplicities and order between
+blocks, including when only one solver can split a link.
+See `replay_consistent` and `added_state`. For distinct links
 at τ + 2 × 10⁻¹³ and τ + 6 × 10⁻¹³ eV in the three-orbital control,
 [1,2] remains attainable and [0,1] fails. The direct result, scalar
 budget and original tolerance sweep stay intact.
@@ -389,9 +394,21 @@ These estimates describe conditioning and carry no formal error guarantee.
 For a same-spin occupied–empty gap Δ > 2η the estimated sine of the
 subspace angle is η/(Δ−η), using the separation from the opposite exact
 subspace. Empty/full spin spaces have zero rotation. An unresolved angle
-has no finite estimate in the report. For b−a use twice the maximum over
-spins of prediction spectral width times the reference sine. Each
-restricted Rayleigh extremum can move. For L = N − tr(P_ref P_pred),
+has no finite estimate in the report.
+
+For b−a, `rotation_error_ev` is twice the maximum over spins of the
+predicted spectral width times the reference sine. The projection of a
+common level cS also contributes c U†SU. A normalization defect can
+therefore move the projected edges even when the spectral width is tiny.
+For a unit coefficient vector the metric normalization error is bounded
+by D o. Use the existing relative error scale above, including the
+matrix-product roundoff term, times the largest absolute predicted
+energy at the native zero. Count this once per edge in
+`projection_error_ev`. Their sum is the risk `error_estimate` used to
+decide whether the original sign needs more evidence. Both the signed
+distance and the fixed reporting band stay unchanged.
+
+For L = N − tr(P_ref P_pred),
 sum the two sine estimates per spin weighted by the smallest of the
 occupied and empty ranks of both pencils. This uses the zero trace of
 a change of projector at fixed rank. Only leakage needs the prediction
