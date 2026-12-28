@@ -610,7 +610,10 @@ def diagnose_kpair(pair, *, device=None, window=None, frontier=None,
     """
     if not isinstance(pair, KPair):
         raise TypeError("expected a loaded KPair")
+    verified = pair.verified
+    if pair.verification == "receipt_verified" and not verified:
+        raise ValueError("verified k-pair was modified after intake")
     s = torch.as_tensor(pair.overlap, device=device)
     ref = SpectralReference(pair.target, s, occupied=pair.metadata["occupied"],
                             window=window, frontier=frontier, orbital_groups=orbital_groups)
-    return ref._diagnose(pair.prediction, error_parts, pair if pair.verified else None)
+    return ref._diagnose(pair.prediction, error_parts, pair if verified else None)

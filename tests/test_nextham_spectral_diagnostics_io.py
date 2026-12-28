@@ -397,3 +397,86 @@ def test_complex_scored_pair_with_both_k_signs_and_translated_self_image(tmp_pat
         np.testing.assert_allclose(first, second.conj(), atol=1e-14, rtol=0.)
     with pytest.raises(ValueError, match="expected_record"):
         load_scored_kpair(a, intent=y, **receipt)
+
+
+@pytest.mark.parametrize("stored,query", [(0., -0.), (-0., 0.), (0, 0.), (0., 0), (0, -0.), (-0., 0)])
+def test_select_numerically_then_bind_the_frozen_coordinate(tmp_path, stored, query):
+    k = [-.25, stored, stored]
+    marker, meta = _scored(tmp_path, k_frac=k)
+    row, intent = _receipt(meta)
+    intent["k_frac"] = [-.25, query, query]
+    pinned = _freeze(tmp_path, row)
+    pair = load_scored_kpair(marker, intent=intent, **pinned)
+    assert pair.verified and json.dumps(pair.metadata["k_frac"]) == json.dumps(k)
+    with pytest.raises(ValueError, match="no matching spectrum point"):
+        load_scored_kpair(marker, intent=dict(intent, k_frac=[-.251, 0., 0.]), **pinned)
+    points = row["spectrum"]["points"]
+    points.append(dict(points[0], k_frac=intent["k_frac"]))
+    other = tmp_path / "duplicate"
+    other.mkdir()
+    with pytest.raises(ValueError, match="duplicate spectrum point"):
+        load_scored_kpair(marker, intent=intent, **_freeze(other, row))
+    points.pop()
+    points[0]["k_frac"] = intent["k_frac"]
+    tampered = tmp_path / "tampered"
+    tampered.mkdir()
+    changed = _freeze(tampered, row)
+    with pytest.raises(ValueError, match="receipt digest mismatch"):
+        load_scored_kpair(marker, intent=intent, receipt=changed["receipt"],
+                          receipt_sha256=pinned["receipt_sha256"])
+    with pytest.raises(ValueError, match="receipt mismatch for k_frac"):
+        load_scored_kpair(marker, intent=intent, **changed)
+
+
+def _analytic_pair(folder):
+    marker, meta = _scored(folder, dict(zip(("H_ref", "H_pred", "S"), synthetic_case("fixture")[:3])))
+    score, intent = _receipt(meta)
+    score["spectrum"]["points"][0].update(
+        reference_gap_ev=2., prediction_gap_ev=2., margin_ev=2.,
+        reference_up=[1, 1], prediction_up=[1, 1])
+    return load_scored_kpair(marker, intent=intent, **_freeze(folder, score))
+
+
+def test_isospectral_verified_mutation_requires_explicit_array_diagnosis(tmp_path):
+    from hamgnn.models.nextham.spectral_diagnostics import diagnose, diagnose_kpair
+
+    pair = _analytic_pair(tmp_path)
+    meta, t, h, s = pair
+    before = diagnose_kpair(pair)
+    assert pair.verified and before["score_comparison"]["status"] == "agree"
+    assert before["rows"]["D0"]["leakage"]["states"] < 1.e-12
+    w, v = np.linalg.eigh(s)
+    root = (v * np.sqrt(w)) @ v.T
+    transform = np.linalg.solve(root, np.diag([-1., 1.]) @ root)
+    h[:] = transform.T @ t @ transform
+    raw = diagnose(t, h, s, occupied=meta["occupied"])
+    assert raw["score_comparison"]["status"] == "not_checked"
+    assert raw["rows"]["D0"]["leakage"]["states"] == pytest.approx(2.)
+    assert raw["events"]["leakage_event"] and raw["events"]["projected_risk"]
+    assert not pair.verified
+    with pytest.raises(ValueError, match="modified"):
+        diagnose_kpair(pair)
+
+
+@pytest.mark.parametrize("field", ["target", "prediction", "overlap", "k_frac", "spin_order", "occupied"])
+@pytest.mark.parametrize("with_score", [False, True])
+def test_stale_verified_identity_or_values_are_refused(tmp_path, field, with_score):
+    from hamgnn.models.nextham.spectral_diagnostics import diagnose_kpair
+
+    if with_score:
+        pair = _analytic_pair(tmp_path)
+    else:
+        marker, meta = _scored(tmp_path)
+        pair = load_kpair(marker, expected_record_sha256=meta["record_sha256"])
+    assert pair.verified
+    if field in ("target", "prediction", "overlap"):
+        getattr(pair, field)[..., 0, 0] += .01
+    elif field == "occupied":
+        pair.metadata["occupied"] = 1
+    elif field == "spin_order":
+        pair.metadata["spin_order"].reverse()
+    else:
+        pair.metadata["k_frac"][1] = -0.
+    assert not pair.verified
+    with pytest.raises(ValueError, match="modified"):
+        diagnose_kpair(pair)

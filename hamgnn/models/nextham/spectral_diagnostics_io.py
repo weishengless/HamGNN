@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Intake for physical nhg-kpair-v1 snapshots and independently frozen B scores."""
 from collections.abc import Sequence
-from dataclasses import dataclass, fields
+from dataclasses import asdict, dataclass, field, fields
 import hashlib
 import json
 import math
@@ -64,6 +64,20 @@ class ScorePoint:
                    None if point["margin_ev"] is None else energy("margin_ev"))
 
 
+def _canonical(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"),
+                      ensure_ascii=True, allow_nan=False).encode("utf-8")
+
+
+def _snapshot(meta, arrays, point):
+    """Local mutation check, distinct from the on-disk record and archive digests."""
+    digest = hashlib.sha256(_canonical([meta, asdict(point) if point is not None else None]))
+    for a in arrays:
+        digest.update(_canonical([a.dtype.str, a.shape]))
+        digest.update(np.ascontiguousarray(a).view(np.uint8))
+    return digest.digest()
+
+
 @dataclass(frozen=True, eq=False)
 class KPair(Sequence):
     """Unpack as before. Verification is an intake result, never a sidecar field."""
@@ -74,10 +88,17 @@ class KPair(Sequence):
     overlap: np.ndarray
     verification: str
     score_point: Optional[ScorePoint] = None
+    _snapshot_at_intake: Optional[bytes] = field(default=None, repr=False)
 
     @property
     def verified(self):
-        return self.verification == "receipt_verified"
+        """Check the current operands. The verification field records the original intake."""
+        if self.verification != "receipt_verified" or self._snapshot_at_intake is None:
+            return False
+        try:
+            return _snapshot(self.metadata, self[1:], self.score_point) == self._snapshot_at_intake
+        except (TypeError, ValueError, OverflowError):
+            return False
 
     def __len__(self):
         return 4
@@ -172,9 +193,7 @@ def _metadata(meta, expected):
 
     # Bind *all* fields, including the NPZ digest, before opening the NPZ.
     record = {k: v for k, v in meta.items() if k != "record_sha256"}
-    encoded = json.dumps(record, sort_keys=True, separators=(",", ":"),
-                         ensure_ascii=True, allow_nan=False).encode("utf-8")
-    actual = hashlib.sha256(encoded).hexdigest()
+    actual = hashlib.sha256(_canonical(record)).hexdigest()
     if actual != _digest(meta["record_sha256"], "record_sha256"):
         raise ValueError("internal record_sha256 mismatch")
     if expected is None:
@@ -223,7 +242,9 @@ def _read(path, expected, binding=None, score_point=None):
     status = _metadata(meta, expected)
     if binding is not None:
         for key, value in binding.items():
-            if meta[key] != value:
+            # Queries are numerical. The selected record must also bind
+            # the frozen spelling of k, including integer and signed zeros.
+            if meta[key] != value or (key == "k_frac" and _canonical(meta[key]) != _canonical(value)):
                 raise ValueError(f"score receipt mismatch for {key}")
     arrays = _arrays(path, meta)
     if score_point is not None:
@@ -231,7 +252,8 @@ def _read(path, expected, binding=None, score_point=None):
         for first, last in (score_point.reference_up, score_point.prediction_up):
             if last > dim or meta["occupied"] - first > dim:
                 raise ValueError("score count range exceeds the spin dimension")
-    return KPair(meta, *arrays, status, score_point)
+    snapshot = _snapshot(meta, arrays, score_point) if status == "receipt_verified" else None
+    return KPair(meta, *arrays, status, score_point, snapshot)
 
 
 def load_kpair(path, *, expected_record_sha256=None):
