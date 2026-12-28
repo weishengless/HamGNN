@@ -25,6 +25,7 @@ from .records import (array_digest, check_graph_identity, checked_sha256, frame_
 _INPUT_HASHES = {"atom_order_sha256", "h0_sg_sha256", "signed_moments_sha256"}
 _PINS = _INPUT_HASHES | {"frame_sha256", "graph_sha256", "moments_sha256"}
 _REFERENCE = "canonical_h0_sg_sha256"  # Optional for replay of pre-R2 registrations.
+_PERIODIC = "periodic_h0_sg_sha256"
 _COMPARISON = ("signed_moments_sha256", _REFERENCE, "input_map_sha256")
 
 
@@ -59,15 +60,9 @@ def _primary_images(data, *, legacy_floor=False):
     return torch.where(residual <= budget, candidate, frac).floor().long()
 
 
-def _canonical_reference(data, ids, order, reference, *, legacy_floor=False):
-    """Bind active H0/Sg entries to stable sites and directed periodic images."""
-    i, j = data.edge_index
-    shift = data.cell_shift.long()
-    if "cell" in data:
-        # Express images relative to representatives in the primary cell.
-        wraps = _primary_images(data, legacy_floor=legacy_floor)
-        shift = shift + wraps[j] - wraps[i]
-    keys = torch.cat((ids[data.edge_index].T, shift), dim=1).numpy()
+def _reference_fields(data, ids, order, reference):
+    """Order active H0/Sg entries by stable sites and directed periodic images."""
+    keys = torch.cat((ids[data.edge_index].T, data.cell_shift.long()), dim=1).numpy()
     edges = np.lexsort(keys.T[::-1])
     fields = dict(atom_ids=ids.numpy()[order], z=data.z.numpy()[order],
                   slots=data.reference_orbitals.numpy()[order], images=keys[edges],
@@ -91,7 +86,49 @@ def _canonical_reference(data, ids, order, reference, *, legacy_floor=False):
             if values.shape[1] == 2 and np.array_equal(values[:, 0], values[:, 1]):
                 values = values[:, :1]
             fields[name] = values
-    return array_digest(fields)
+    return fields, edges
+
+
+def _canonical_reference(data, fields, edges, *, legacy_floor=False):
+    """Retain the original primary-cell digest for pin validation and replay."""
+    if "cell" not in data:
+        return array_digest(fields)
+    i, j = data.edge_index
+    wraps = _primary_images(data, legacy_floor=legacy_floor)
+    images = fields["images"].copy()
+    images[:, 2:] += (wraps[j] - wraps[i]).numpy()[edges]
+    return array_digest(dict(fields, images=images))
+
+
+def _periodic_images(keys):
+    """Choose one integer representative per component of the directed graph.
+
+    Keys are sorted by stable endpoints and then translation. A site wrap
+    adds the same offset to all images of an ordered pair, preserving this
+    order. Starting at the smallest ID, make the first edge to each new site
+    a zero-shift edge. All other shifts (including winding cycles) survive
+    in that common frame. No position, face test or label is needed here.
+    """
+    neighbors = {}
+    for i, j, *shift in keys.tolist():
+        neighbors.setdefault(i, {}).setdefault(j, shift)
+    offsets = {}
+    for root in neighbors:
+        if root in offsets:
+            continue
+        offsets[root] = (0, 0, 0)
+        pending = [root]
+        while pending:
+            i = pending.pop()
+            for j, shift in neighbors[i].items():
+                if j not in offsets:
+                    offsets[j] = tuple(a - b for a, b in zip(offsets[i], shift))
+                    pending.append(j)
+    images = keys.copy()
+    for edge in images:
+        i, j = edge[:2]
+        edge[2:] = [int(r) + b - a for r, a, b in zip(edge[2:], offsets[i], offsets[j])]
+    return images
 
 
 def input_fingerprints(graph, signed_moments):
@@ -112,20 +149,30 @@ def _fingerprints(graph, signed_moments, *, replay=None):
     reference.update({k: geometry[k] for k in (*FIELDS, "cell") if k in geometry})
     reference["unit"] = np.frombuffer(unit.encode("ascii"), dtype=np.uint8)
     stored = array_digest(reference)
-    canonical = _canonical_reference(geometry, ids, order, reference)
+    fields, edges = _reference_fields(geometry, ids, order, reference)
+    canonical = _canonical_reference(geometry, fields, edges)
     # Replay only an exact R2 digest over the same source-order bytes. Retain
     # the original identity throughout prediction and scoring, never upgrade it.
     if (replay is not None and replay["h0_sg_sha256"] == stored
             and _REFERENCE in replay and replay[_REFERENCE] != canonical
-            and replay[_REFERENCE] == _canonical_reference(geometry, ids, order, reference,
-                                                          legacy_floor=True)):
+            and replay[_REFERENCE] == _canonical_reference(geometry, fields, edges, legacy_floor=True)):
         warnings.warn("Replaying the registered R2 floor digest. Register both arms afresh "
                       "for corrected image comparison.", RuntimeWarning, stacklevel=2)
         canonical = replay[_REFERENCE]
-    return dict(atom_order_sha256=atom_order_digest(graph),
-                h0_sg_sha256=stored, canonical_h0_sg_sha256=canonical,
-                signed_moments_sha256=array_digest(dict(atom_ids=ids.numpy()[order],
-                                                         signed=moments.astype(np.float64)[order])))
+    result = dict(atom_order_sha256=atom_order_digest(graph),
+                  h0_sg_sha256=stored, canonical_h0_sg_sha256=canonical,
+                  signed_moments_sha256=array_digest(dict(atom_ids=ids.numpy()[order],
+                                                           signed=moments.astype(np.float64)[order])))
+    # Only inter-site images need an additional proof. Never add it to an
+    # old registration. A separate field name distinguishes the two digests.
+    images = fields.pop("images")
+    inter_site = np.any(images[:, 0] != images[:, 1])
+    if replay is not None and _PERIODIC in replay and not inter_site:
+        raise ValueError("unexpected periodic reference proof without inter-site edges")
+    if inter_site and (replay is None or _PERIODIC in replay):
+        fields["periodic_images"] = _periodic_images(images)
+        result[_PERIODIC] = array_digest(fields)
+    return result
 
 
 def physical_h_digest(h, unit):
@@ -137,7 +184,7 @@ def validate_evidence(proof, frame):
     """Validate the public, locator-free evidence carried by a prediction."""
     required = _PINS | {"input_map_sha256"}
     if (not isinstance(proof, dict) or not required <= proof.keys()
-            or proof.keys() - required - {"grant_sha256", "labels_sha256", _REFERENCE}):
+            or proof.keys() - required - {"grant_sha256", "labels_sha256", _REFERENCE, _PERIODIC}):
         raise ValueError("invalid input evidence fields")
     for value in proof.values():
         checked_sha256(value)
@@ -280,6 +327,9 @@ def comparison_identity(row, registration_for):
                 or any(files.pins.get(k) != row[k] for k in _COMPARISON)):
             raise ValueError("missing or inconsistent H0/Sg input registration")
         validate_evidence(dict(files.pins), dict(row, schema="nhg-frame-v1"))
+        # The exact label-aligned image set is checked at scoring. Use only
+        # the independent registration for this additional comparison key.
+        reference = files.pins.get(_PERIODIC, reference)
     return signed, reference
 
 
@@ -294,7 +344,7 @@ def _join(path, pin, frames, grant=None, operation=None):
     result, seen = {}, set()
     for line in pinned_bytes(path, pin).decode("utf-8").splitlines():
         row = strict_json(line)
-        allowed = _PINS | {_REFERENCE, "dataset_id", "frame_id", "graph", "moments", "labels",
+        allowed = _PINS | {_REFERENCE, _PERIODIC, "dataset_id", "frame_id", "graph", "moments", "labels",
                            "labels_sha256", "grant_sha256", "external"}
         if (not isinstance(row, dict) or row.keys() - allowed
                 or not isinstance(row.get("external", []), list)):
@@ -309,8 +359,9 @@ def _join(path, pin, frames, grant=None, operation=None):
         if row.get("dataset_id") != frame["dataset_id"] or row.get("grant_sha256") != grant:
             raise ValueError("input map dataset or grant mismatch")
         proof = {k: checked_sha256(row.get(k)) for k in _PINS}
-        if _REFERENCE in row:
-            proof[_REFERENCE] = checked_sha256(row[_REFERENCE])
+        for name in (_REFERENCE, _PERIODIC):
+            if name in row:
+                proof[name] = checked_sha256(row[name])
         proof["input_map_sha256"] = pin
         if grant is not None:
             proof["grant_sha256"] = grant

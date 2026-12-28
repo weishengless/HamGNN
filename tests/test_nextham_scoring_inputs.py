@@ -272,3 +272,113 @@ def test_replay_exact_legacy_floor_without_rewriting_the_pin(tmp_path, monkeypat
     assert score["input_map_sha256"] == files.pins["input_map_sha256"]
     with pytest.raises(ValueError, match="canonical_h0_sg_sha256"):
         registered(tmp_path, dict(row, canonical_h0_sg_sha256="f"*64)).load_inputs(FRAME)
+
+
+# These pairs cover a face, a site just below it and two larger triclinic translations.
+_WRAP_CASES = [
+    (_TRICLINIC, [0., 0., 0.], [0, 0, 1]),
+    (_TRICLINIC, [.213, .14, -3.e-7], [0, 0, 2]),
+    ([[64, 1, 1], [1, 64, 38], [3, 1, 64]], [.14, .95, 0.], [0, 1, 1]),
+    ([[30, 10, 13], [22, 25, 11], [5, 4, 33]], [.63, .1, 0.], [3, 3, 3]),
+]
+
+
+@pytest.mark.parametrize("cell,site,wrap", _WRAP_CASES)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize("change", [None, "permute", "h0", "sg", "moments"])
+def test_registered_comparison_uses_the_verified_translation(tmp_path, cell, site, wrap, dtype, change):
+    opts = dict(cell=torch.tensor(cell, dtype=dtype), site=torch.tensor(site, dtype=dtype))
+    a, left = arm(tmp_path / "a", "r2", **opts)
+    b, right = arm(tmp_path / "b", "nextham4", change, wraps=torch.tensor([wrap, [0, 0, 0]]), **opts)
+    assert a["seed_id"] == b["seed_id"] == "B1"
+    assert a["spectrum"]["occupied"] == 51 and a["spectrum"]["points"][0]["k_frac"] == [.173, 0., 0.]
+    for key in ("frame_id", "label_sha256", "basis_id", "spectrum"):
+        assert a[key] == b[key]
+    assert (a["signed_moments_sha256"] != b["signed_moments_sha256"]) == (change == "moments")
+    for key in ("input_map_sha256", "h0_sg_sha256"):
+        assert left.pins[key] != right.pins[key]
+    assert (left.pins["periodic_h0_sg_sha256"] != right.pins["periodic_h0_sg_sha256"]) == (
+        change in ("h0", "sg"))
+
+    def registration(row):
+        return {"r2": left, "nextham4": right}[row["model_id"]]
+
+    for reduce, count in ((pair_scores, 1), (aggregate_scores, 2)):
+        if change in ("h0", "sg", "moments"):
+            with pytest.raises(ValueError, match="H0/Sg|magnetic|identity"):
+                reduce([a, b], registration_for=registration)
+        else:
+            rows = reduce([a, b], registration_for=registration)
+            assert len(rows) == count and all(r["input_check"] == "registered" for r in rows)
+
+
+def test_periodic_proof_preserves_winding_parallel_and_self_images():
+    from torch_geometric.data import Data
+
+    # Two components, a winding triangle, parallel 0->1 images and a 4->4 self image.
+    edge = torch.tensor([[0, 1, 2, 0, 3, 4], [1, 2, 0, 1, 4, 4]])
+    shifts = torch.zeros(6, 3, dtype=torch.long)
+    shifts[2, 0], shifts[3, 1], shifts[5, 2] = 1, 1, 1
+    cell = torch.diag(torch.tensor([16., 32., 32.]))
+    g = Data(z=torch.ones(5, dtype=torch.long), atom_ids=torch.tensor([71, 6, 30, 15, 9]),
+             pos=torch.arange(15.).reshape(5, 3), cell=cell[None],
+             edge_index=torch.cat((edge, edge.flip(0)), dim=1),
+             cell_shift=torch.cat((shifts, -shifts)), inv_edge_idx=(torch.arange(12) + 6) % 12,
+             reference_unit="eV", h0_independent=True, reference_orbitals=torch.ones(5, 1, dtype=torch.bool),
+             Hon0=torch.ones(5, 1), Sgon=torch.ones(5, 1), Hoff0=torch.ones(12, 1), Sgoff=torch.zeros(12, 1))
+
+    def key():
+        g.nbr_shift = g.cell_shift.float() @ cell
+        return input_fingerprints(g, torch.ones(5))["periodic_h0_sg_sha256"]
+
+    original = key()
+    wrap_sites(g, torch.tensor([[2, 3, 0], [0, 0, 0], [-1, -1, 2], [0, 1, 2], [1, -1, 3]]))
+    assert key() == original
+    for index in (2, 3, 5):
+        g.cell_shift[index, 0] += 1
+        g.cell_shift[index + 6, 0] -= 1
+        assert key() != original
+        g.cell_shift[index, 0] -= 1
+        g.cell_shift[index + 6, 0] += 1
+
+
+def test_periodic_identity_comes_only_from_checked_registration(tmp_path, monkeypatch):
+    from hamgnn.models.nextham import input_evidence
+
+    row, _ = inputs(tmp_path)
+    row["periodic_h0_sg_sha256"] = "a" * 64
+    with pytest.raises(ValueError, match="periodic_h0_sg_sha256 mismatch"):
+        registered(tmp_path, row).load_inputs(FRAME)
+
+    a, left = arm(tmp_path / "a", "r2")
+    b, right = arm(tmp_path / "b", "nextham4", "sg")
+    b["periodic_h0_sg_sha256"] = left.pins["periodic_h0_sg_sha256"]
+
+    def registration(row):
+        return {"r2": left, "nextham4": right}[row["model_id"]]
+
+    def offline(*args, **kwargs):
+        pytest.fail("the reducers must not reopen any input files")
+
+    monkeypatch.setattr(input_evidence, "pinned_bytes", offline)
+    for reduce in (pair_scores, aggregate_scores):
+        with pytest.raises(ValueError, match="H0/Sg|identity"):
+            reduce([a, b], registration_for=registration)
+
+
+def test_pre_r4_registrations_replay_with_their_original_proof(tmp_path):
+    row, h = inputs(tmp_path)
+    del row["periodic_h0_sg_sha256"]
+    sources = [R2, dict(R2, model_id="nextham4", checkpoint_id="four")]
+    row["external"] = [dict(s, h_sha256=physical_h_digest(h, "Hartree")) for s in sources]
+    files = registered(tmp_path, row)
+    packet = files.load_inputs(FRAME)
+    assert "periodic_h0_sg_sha256" not in packet.pins
+    scores = []
+    for source in sources:
+        path = tmp_path / (source["model_id"] + ".json")
+        store(path, packet.graph, h, inputs=packet, source=source)
+        scores.append(score_prediction(path, files.load_labels(FRAME), frame=FRAME))
+    for reduce in (pair_scores, aggregate_scores):
+        result = reduce(scores, registration_for=lambda row: files)
+        assert all(r["input_check"] == "registered" for r in result)

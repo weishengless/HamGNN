@@ -179,7 +179,8 @@ Each map row has a unique `frame_id` and binds the following fields.
 | `graph`, `moments`, `graph_sha256`, `moments_sha256` | Trusted graph NPZ and numeric initial-moment NPY locators relative to the map and their exact byte digests |
 | `labels`, `labels_sha256` | Optional pair for later scoring. Prediction opens neither the label file nor its contents |
 | `atom_order_sha256`, `h0_sg_sha256`, `signed_moments_sha256` | Source order, exact reference inputs and signed magnetic state from `input_fingerprints(graph, signed_moments)` |
-| `canonical_h0_sg_sha256` | Additional output of the same function for matched comparisons. Older maps remain usable for replay |
+| `canonical_h0_sg_sha256` | Existing primary-cell digest checked for each arm. Older maps remain usable for replay |
+| `periodic_h0_sg_sha256` | Additional output of the same function for graphs with inter-site edges. Include it when registering both arms for wrap-invariant comparisons |
 | `external` | Optional list of externally reconstructed predictions with model, seed and checkpoint IDs and `h_sha256 = physical_h_digest(h, unit)` |
 | `grant_sha256` | Only for the approved A14 profile. Must equal the separately pinned original roster digest |
 
@@ -355,13 +356,35 @@ Ordered label identity and periodic alignment remain separate requirements.
 The aggregate checks consistent inputs across observations of the same frame.
 Only the paired join checks partner coverage.
 
-#### Integer images at triclinic faces
+#### Comparing periodic registrations
 
 For a translation of site i by integer row wᵢ, add wᵢ − wⱼ to the stored
-shift for i → j and recompute the Cartesian shift. The comparison key uses
-R + wⱼ − wᵢ in primary-cell representatives, so this translation cancels.
-The raw graph, atom order and file digests still refer to each arm's own
-bytes. Always register both arms independently.
+shift for i → j and recompute the Cartesian shift. Scoring verifies the
+integer translation against the authorized label geometry, then checks
+R + wⱼ − wᵢ in label order and the exact reverse map. The cell tolerance
+remains 1e-6 Bohr with zero relative slack. The Cartesian residual must
+stay within 1e-5 Bohr.
+
+Independent FP32 positions near a cell face can pass these checks yet
+fall on opposite sides of a primary-cell rounding boundary. For registered
+comparisons the additional digest uses integer shifts only. In each connected
+component, start at the smallest stable atom ID. Visit neighbours in stable
+ID order and use the lexicographically first image when assigning a new
+site. Set the root offset to zero and assign tⱼ = tᵢ − R on each discovery
+edge. Hash **all** directed images as (IDᵢ, IDⱼ, R + tⱼ − tᵢ), with the same
+active blocks, units and slots as before. A wrap adds the same vector to
+all images of an ordered pair, preserving their order. The offsets then
+change by wᵢ minus the root translation. These changes cancel on every
+edge, preserving parallel images, translated self images and cycle shifts.
+
+Prediction recomputes this proof from the registered inputs without reading
+labels. Both reducers take it only from the independently pinned map returned
+by `registration_for`. Neither reducer reopens the graph or trusts an extra
+score field. Existing file, source-order and primary-cell pins remain
+mandatory wherever previously required. Unregistered descriptive replay
+keeps its original checks.
+
+#### Replaying primary-cell evidence
 
 The FP64 fractional solve can put a coordinate just below an integer even
 at an exact face. For the image index alone, check the Cartesian displacement
@@ -376,14 +399,15 @@ floor. No positions, values or directed shifts in the source are changed.
 The scorer still checks the actual displacement against the label geometry
 and requires the exact directed image set and reverse map.
 
-New registrations use this face check. When an independently pinned R2
-map differs only because the earlier uncorrected floor chose another image,
+When an independently pinned R2 map differs only because the earlier
+uncorrected floor chose another image,
 the loader requires the exact stored-order digest and a reproduction of the
 old comparison digest. It warns and retains the old pin throughout replay.
-An unreproducible pin fails. A pair with different comparison digests still
-fails, including across versions. Re-register the original verified inputs
-for both arms to compare under the corrected convention. Keep old maps,
-predictions and scores intact.
+An unreproducible pin fails. Maps without the additional proof use the
+original primary-cell digest. The two comparison digests are distinct.
+To compare a legacy arm with a newly registered inter-site graph, register
+both original inputs under the same convention. Keep old maps, predictions
+and scores intact.
 
 ### Matrix and spectral outputs
 
