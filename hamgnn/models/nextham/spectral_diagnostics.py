@@ -538,7 +538,7 @@ class SpectralReference:
         return self._diagnose(H_pred, error_parts, None)
 
     @torch.no_grad()
-    def _diagnose(self, H_pred, error_parts, score_point):
+    def _diagnose(self, H_pred, error_parts, pair):
         checks = _Checks(self.checks)
         pred = checks.matrix("H_pred", H_pred, self.h.shape).to(self.S.device)
         delta = pred - self.h
@@ -578,7 +578,8 @@ class SpectralReference:
                               None if row["leakage"] is None else row["leakage"]["states"])
         assess_events(events, self.ref, direct, self.h, pred, self.S,
                       conditioning["condition_number"], checks)
-        comparison = compare_score(self.ref, direct, score_point)
+        comparison = compare_score(self.ref, direct, pair.score_point if pair is not None else None,
+                                   pair=pair, condition=conditioning["condition_number"])
         return dict(events=events, score_comparison=comparison,
                     dimension=self.dim, occupied=self.ref.n, unit="eV",
                     rms_ev=float(delta.abs().square().mean().sqrt()),
@@ -612,4 +613,4 @@ def diagnose_kpair(pair, *, device=None, window=None, frontier=None,
     s = torch.as_tensor(pair.overlap, device=device)
     ref = SpectralReference(pair.target, s, occupied=pair.metadata["occupied"],
                             window=window, frontier=frontier, orbital_groups=orbital_groups)
-    return ref._diagnose(pair.prediction, error_parts, pair.score_point if pair.verified else None)
+    return ref._diagnose(pair.prediction, error_parts, pair if pair.verified else None)

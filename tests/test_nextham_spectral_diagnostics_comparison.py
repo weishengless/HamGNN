@@ -293,3 +293,88 @@ def test_edge_cluster_not_spanning_filling_does_not_change_decisions(tmp_path):
     comp = diagnose_kpair(_read(tmp_path, t))["score_comparison"]
     assert [q["lower_rank"] for q in comp["reference"]["links"]] == [1, 2]
     assert comp["status"] == "agree" and comp["affected_decisions"] == []
+
+
+def _double_links(offset, draws):
+    rng = np.random.default_rng(110)
+    levels = ([0., 2.e-9, 2.], [-TAU - offset, 2.e-9 + TAU + 3 * offset, 3.])
+    for _ in range(draws):
+        q = np.linalg.qr(rng.normal(size=(3, 3)))[0]
+        h = np.stack([q @ np.diag(e) @ q.T for e in levels])
+        yield (h + h.transpose(0, 2, 1)) * .5
+
+
+@pytest.mark.parametrize("offset,expected", [(0., "boundary_uncertain"),
+                                            (2.e-13, "boundary_uncertain"), (2.e-11, "agree")])
+def test_two_flanks_can_round_in_opposite_orders(tmp_path, offset, expected):
+    for i, h in enumerate(_double_links(offset, 10)):
+        folder = tmp_path / str(i)
+        folder.mkdir()
+        pair = _read(folder, h, n=2)
+        report = diagnose_kpair(pair)
+        cmp = report["score_comparison"]
+        assert cmp["status"] == expected
+        assert cmp["consumer"]["reference_up"] == report["rows"]["reference"]["spin_up_range"]
+        assert cmp["consumer"]["prediction_up"] == report["rows"]["D0"]["spin_up_range"]
+        for name in ("reference", "prediction"):
+            context = cmp[name]
+            assert abs(context["gap_ev"] - 2.e-9) < 1.e-14
+            assert not context["raw"]["projector_unique"]
+            if offset == 0.:
+                evidence = context["link_order"]
+                assert evidence["unresolved"] and evidence["replay_consistent"]
+                assert evidence["replay"]["raw"]["up"] == cmp["producer"][name + "_up"]
+                assert len(evidence["replay"]["links"]) == 3
+            elif offset == 2.e-13:
+                assert not context["link_order"]["unresolved"]
+                assert [t["up"] for t in context["transitions"]] == [[1, 2], [0, 2]]
+            else:
+                assert context["lower"]["up"] == context["upper"]["up"] == [1, 1]
+        assert set(cmp["affected_decisions"]) == (set() if expected == "agree" else {
+            "reference_up", "prediction_up", "margin_available"})
+
+
+@pytest.mark.parametrize("change,failed", [
+    (dict(reference_up=[0, 0], margin_ev=0.), "reference_up"),
+    (dict(prediction_up=[2, 2]), "prediction_up"),
+    (dict(prediction_gap_ev=.001), "prediction_gap_ev"),
+    (dict(reference_up=[1, 1], margin_ev=None), "margin_available"),
+    (dict(reference_up=[1, 1], margin_ev=.01), "margin_ev"),
+])
+def test_local_link_order_cannot_bypass_a_wrong_score(tmp_path, change, failed):
+    h = next(_double_links(0., 1))
+    pair = _read(tmp_path, h, n=2, changes=change)
+    cmp = diagnose_kpair(pair)["score_comparison"]
+    assert pair.verified and cmp["status"] == "mismatch"
+    assert failed in cmp["mismatches"]
+
+
+def test_unobserved_permutation_is_not_a_witness(tmp_path):
+    # Exact diagonal entries have no rotated rounding error. Neither solver
+    # observes the right link alone, even though the two spacings coincide.
+    h = _diagonal([0., 2.e-9, 2.], [-TAU, 2.e-9 + TAU, 3.])
+    pair = _read(tmp_path, h, n=2, changes={"reference_up": [0, 1], "margin_ev": None})
+    cmp = diagnose_kpair(pair)["score_comparison"]
+    assert cmp["reference"]["link_order"]["unresolved"]
+    assert not cmp["reference"]["link_order"]["added_state"]
+    assert cmp["status"] == "mismatch" and "reference_up" in cmp["mismatches"]
+
+
+@pytest.mark.parametrize("error,expected", [(1.e-16, "boundary_uncertain"), (5.e-13, "mismatch")])
+def test_only_a_numerically_consistent_order_reversal_supplies_evidence(tmp_path, monkeypatch,
+                                                                       error, expected):
+    # Inject only the independent solver output to exercise both paths
+    # deterministically, irrespective of the LAPACK version.
+    from hamgnn.models.nextham import spectral_diagnostics_comparison as comparison
+
+    h = _diagonal([0., 2.e-9, 2.], [-TAU, 2.e-9 + TAU, 3.])
+    pair = _read(tmp_path, h, n=2, changes={"reference_up": [0, 1], "margin_ev": None})
+    witness = np.diagonal(h, axis1=-2, axis2=-1).copy()
+    witness[1, :2] -= error
+    monkeypatch.setattr(comparison, "_eigenvalues_only",
+                        lambda a, s, n: comparison.Levels(witness, n))
+    cmp = diagnose_kpair(pair)["score_comparison"]
+    info = cmp["reference"]["link_order"]
+    assert info["replay"]["raw"]["up"] == [0, 1]
+    assert info["added_state"] is (expected == "boundary_uncertain")
+    assert cmp["status"] == expected

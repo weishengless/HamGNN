@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Compare a frozen score with independent direct solves at the same filling."""
 import numpy as np
+import torch
 
-from .spectral_diagnostics_metrics import TIE_EV, expand
+from .spectral_diagnostics_metrics import Levels, TIE_EV, expand
 
 
 # The bracket only describes decision sensitivity. It never changes the raw
@@ -39,6 +40,72 @@ def filling_bracket(levels):
     return result, states
 
 
+def _eigenvalues_only(h, s, n):
+    """Replay on CPU in the original real or complex dtype of the verified operands."""
+    h, s = torch.as_tensor(h), torch.as_tensor(s)
+    dtype = torch.promote_types(h.dtype, s.dtype)
+    lower = torch.linalg.cholesky(s.to(dtype))
+    left = torch.linalg.solve_triangular(lower, h.to(dtype), upper=False)
+    white = torch.linalg.solve_triangular(lower, left.mH, upper=False).mH
+    return Levels(torch.linalg.eigvalsh(white).numpy(), n)
+
+
+def _link_order(levels, context, states, h, s, condition):
+    """Add at most one witnessed joint state when local links can exchange order."""
+    low, high = TIE_EV - TIE_BAND_EV, TIE_EV + TIE_BAND_EV
+    critical = [link for link in context["links"] if low < link["spacing_ev"] <= high]
+    if len(critical) < 2 or levels.gap > high:
+        return
+
+    # Normwise FP64 scale for the metric transform and eigensolve. Each
+    # spacing subtracts two levels, comparing two spacings involves four.
+    eta = 8 * np.finfo(float).eps * levels.dim * condition * float(np.max(np.abs(levels.joint)))
+    separation = float(np.diff(sorted(x["spacing_ev"] for x in critical)).min())
+    info = dict(min_separation_ev=separation, order_error_estimate_ev=4 * eta,
+                unresolved=bool(separation <= 4 * eta), added_state=False)
+    context["link_order"] = info
+    if not info["unresolved"]:
+        return
+
+    replay = _eigenvalues_only(h, s, levels.n)
+    witness, _ = filling_bracket(replay)
+    info["replay"] = dict(solver="eigvalsh", raw=witness["raw"], links=witness["links"])
+    delta = float(np.max(np.abs(replay.energies - levels.energies)))
+    info["max_level_difference_ev"] = delta
+    # Match local ranks, spin order and both bracket endpoints. An unrelated
+    # tie must not supply an interval missing from the direct sweep.
+    start = context["links"][0]["lower_rank"] - 1
+    stop = context["links"][-1]["lower_rank"] + 1
+    ranks = slice(start, stop)
+    same_spins = np.array_equal(levels.order[ranks] < levels.dim, replay.order[ranks] < levels.dim)
+    consistent = (delta <= eta and same_spins and levels.up_to(start) == replay.up_to(start)
+                  and [v["lower_rank"] for v in context["links"]]
+                  == [v["lower_rank"] for v in witness["links"]]
+                  and all(context[k] == witness[k] for k in ("lower", "upper")))
+    info["replay_consistent"] = bool(consistent)
+    outcome = (tuple(replay.bounds), not replay.ambiguous)
+    if not consistent or outcome in states:
+        return
+
+    # A new state must actually reverse two indistinguishable critical
+    # links. Compare the latest joined and earliest unjoined direct gaps
+    # in the order witnessed at the raw threshold of the replay.
+    gaps = np.diff(replay.joint)
+    joined, separate = [], []
+    for link in context["links"]:
+        g = link["spacing_ev"]
+        taken = gaps[link["lower_rank"] - 1] <= TIE_EV
+        if taken != (g <= TIE_EV) and not low < g <= high:
+            return
+        (joined if taken else separate).append(g)
+    if joined and separate:
+        inversion = max(joined) - min(separate)
+        info["inversion_ev"] = inversion
+        if 0. <= inversion <= 4 * eta and low < min(separate) <= max(joined) <= high:
+            states.add(outcome)
+            info["added_state"] = True
+
+
 def _energy(b, c):
     if b is None or c is None:
         return dict(status="not_checked", reason="no pair of defined scalars")
@@ -56,7 +123,7 @@ def _decision(possible, sensitive, reason):
     return dict(status="agree")
 
 
-def compare_score(reference, prediction, point):
+def compare_score(reference, prediction, point, *, pair=None, condition=1.):
     """Compare after solving. A matched digest by itself supplies no numerical evidence."""
     ref, ref_states = filling_bracket(reference)
     pred, pred_states = filling_bracket(prediction)
@@ -70,6 +137,9 @@ def compare_score(reference, prediction, point):
                     checks={}, affected_decisions=[], mismatches=[],
                     counts=dict(definite=0, boundary_uncertain=0, unavailable=0, not_checked=1))
 
+    if pair is not None:
+        _link_order(reference, ref, ref_states, pair.target, pair.overlap, condition)
+        _link_order(prediction, pred, pred_states, pair.prediction, pair.overlap, condition)
     result["producer"] = dict(reference_gap_ev=point.reference_gap_ev,
                               prediction_gap_ev=point.prediction_gap_ev,
                               reference_up=list(point.reference_up),
