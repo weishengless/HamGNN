@@ -111,6 +111,31 @@ the following cases.
 | `legacy_unverified` | Original v1 layout and payload only | false |
 | `synthetic` | CLI-generated in-memory example | false |
 
+Keep three results separate. Intake checks the files. `score_comparison`
+checks the five numbers at the intended filling. `events.reliability`
+assesses the two physical event signs. A change of eigenvectors can keep
+the entire spectrum fixed while moving two states into the empty space.
+
+**Editing in Python.** `pair.verification` records the original read.
+For a verified pair, `pair.verified` also checks a local fingerprint of
+the current metadata, three arrays (including shape and dtype) and
+selected score. A content change makes it false. `diagnose_kpair(pair)`
+then raises before solving, including for edits through unpacked arrays
+or nested lists. The check costs one linear read of the operands.
+Keep the verified instance stable during use. This guards against
+accidental edits, without providing synchronization with concurrent writers.
+For a deliberate intervention, copy the array and use the raw API.
+
+```python
+from hamgnn.models.nextham.spectral_diagnostics import diagnose
+
+meta, target, predicted, overlap = pair
+trial = predicted.copy()
+trial[0, 0, 0] += 0.01
+intervention = diagnose(target, trial, overlap, occupied=meta["occupied"])
+assert intervention["score_comparison"]["status"] == "not_checked"
+```
+
 A scored `nhg-kpair-v1` header adds all seven fields `dataset_id`, `exposure`,
 `eligible_spectrum`, `degeneracy_tol_ev`, `prediction_sha256`, `label_sha256`
 and `record_sha256`. Partial extensions, duplicate JSON keys, unsupported
@@ -150,10 +175,12 @@ status. For a Python caller, treat `mismatch` as a failed comparison.
 
 The required group is `reference_gap_ev`, `prediction_gap_ev`,
 `reference_up`, `prediction_up` and nullable `margin_ev`. Reject partial
-groups, malformed ranges and non-finite values. Both signs of zero in
-a k query select the same numerical coordinate. Its frozen representation
-and digest remain unchanged. A different k, including a very close
-neighbor, cannot match. Read `producer`, `consumer`, `checks` and
+groups, malformed ranges and non-finite values. A k query matches by
+exact numerical value, so `0`, `0.0` and `-0.0` select the same point.
+Duplicate numerical matches fail. Once selected, the frozen coordinate
+must have the same canonical JSON representation as the authenticated
+header. Changing a zero there invalidates the binding even with a new
+outer file hash. A different physical k, however close, cannot match. Read `producer`, `consumer`, `checks` and
 `mismatches` for the operands, absolute errors and reasons.
 
 The raw rule connects consecutive joint spacings ≤ τ = 10⁻⁸ eV. For the
@@ -166,6 +193,29 @@ count intervals and projector decisions are jointly attainable. A
 same-spin tie can change projector uniqueness alone. A further link in
 a chain can change counts while the central spacing stays tied. A
 remote tie cannot excuse a local discrepancy.
+
+**Nearly simultaneous links.** Consider a 2 × 10⁻⁹ eV same-spin
+spacing at the cut, flanked by two cross-spin spacings at τ. Adding
+the left link first can give [1,2] and adding the right first can give
+[0,1]. A single threshold sweep sees at most one intermediate order.
+
+Where multiple local links can switch, inspect `link_order`. In a
+verified comparison the FP64 level scale is η = 8 D ε κ(S) max |E|,
+where ε is binary64 machine epsilon. This normwise estimate allows for
+complex arithmetic, dot products of length D and amplification by both
+metric factors. The ordering estimate is 4η because two differences
+involve four levels. Unresolved order triggers an independent CPU `eigvalsh`
+replay of the verified pencil in its native real or complex precision.
+No link outside the original bracket can switch to justify a new state.
+
+The replay reports its raw result, local spacings and signed distances.
+A new range must occur together with its projector decision at τ in that
+replay. It also requires consistent level differences (≤ η), local ranks
+and spin order, unchanged bracket endpoints and a witnessed inversion
+within 4η. See `replay_consistent` and `added_state`. For distinct links
+at τ + 2 × 10⁻¹³ and τ + 6 × 10⁻¹³ eV in the three-orbital control,
+[1,2] remains attainable and [0,1] fails. The direct result, scalar
+budget and original tolerance sweep stay intact.
 
 Flag affected decisions even when B and C round the same way. Whether a
 margin exists follows only the reference count interval. If the producer
@@ -325,9 +375,44 @@ allows for accumulation of probability sums over the occupied space,
 well inside the 10⁻⁸ identity check. These reporting bands are specific
 to the synthetic controls. They do not move the event thresholds.
 
-The controls CLI reports the original nine, extended eleven and a separate
-boundary cohort. Each summary retains `definite_counts` for each alarm
-alongside counts of uncertain and unavailable labels, separately for each
+**Projector conditioning.** A small residual can coexist with a large
+error in the direction of a nearly degenerate eigenvector. In
+`events.reliability`, `reference` and `prediction` give separate up and
+down estimates. With κ = λ_max(S)/λ_min(S), measured worst normalized
+original residual r and S-orthogonality defect o, use the relative
+error scale D [κ max(8ε, 2r) + o]. Here 8ε allows for complex products,
+2r for both terms in the residual normalization, and D accounts for
+dot-product length and conversion of entrywise defects to norm scales.
+Multiply by the largest absolute energy in each spin to get η in eV.
+These estimates describe conditioning and carry no formal error guarantee.
+
+For a same-spin occupied–empty gap Δ > 2η the estimated sine of the
+subspace angle is η/(Δ−η), using the separation from the opposite exact
+subspace. Empty/full spin spaces have zero rotation. An unresolved angle
+has no finite estimate in the report. For b−a use twice the maximum over
+spins of prediction spectral width times the reference sine. Each
+restricted Rayleigh extremum can move. For L = N − tr(P_ref P_pred),
+sum the two sine estimates per spin weighted by the smallest of the
+occupied and empty ranks of both pencils. This uses the zero trace of
+a change of projector at fixed rank. Only leakage needs the prediction
+projector. A missing required partition stays unavailable.
+
+Read the `risk` and `leakage` entries for units, `error_estimate`,
+`method`, `replay_distance` and `reliable_sign`. Points in the fixed
+bands remain uncertain. Outside the bands, a sign that the estimated
+projector error could reverse requires additional evidence. On exactly
+Hermitian pencils with D ≤ 16 an independent 80-digit `mpmath` Cholesky
+solve checks the same partition and sign against the same band. The
+dimension cap limits the cost of this extra dense calculation only.
+A conflicting, borderline or unresolved sign stays `boundary_uncertain`
+and contributes zero to the definite denominator. None of this changes
+the original solve, raw distance or historical Boolean.
+
+The controls CLI reports the historical nine, extended eleven, boundary
+cohort and a separate `small_gap` cohort. The latter covers both pencil
+orientations, the identity and two diagonal metrics, plus controls
+with a signed diagonal bias. Each summary retains `definite_counts`
+for each alarm alongside counts of uncertain and unavailable labels, separately for each
 event. The raw tables include borderline signs for replay. Neither table
 treats missing leakage as zero. At an analytic separation of zero and
 leakage of half a state, rotating the basis can flip either raw boolean
@@ -383,8 +468,15 @@ compression itself is nearly zero. The maxima before and during assembly
 are `restriction_non_hermiticity_ev` and `restriction_assembly_ev`.
 The direct full-space and original-pencil checks still use the unmodified
 operators. D5 retains direct predicted entries where the
-mask keeps the error and shifted reference entries elsewhere. The
-unshifted physical pencils are checked again after back-transformation.
+mask keeps the error and shifted reference entries elsewhere. Inspect
+`checks.D5_non_hermiticity_ev` for the raw assembled mask defect.
+A defect above 10⁻¹⁰ fails before forming the Hermitian bilinear form.
+Tiny hybrids can be sensitive even to smaller rounding skew.
+`D5_assembly_ev` reports the largest entry change. The solve and
+physical backcheck use the identical checked operator, with maxima
+`D5_hybrid_residual` and `D5_hybrid_S_orthogonality` in PAO space.
+
+The unshifted physical pencils are checked again after back-transformation.
 Their worst residual and orthogonality defects are reported separately
 in `checks.original_pencil_residual` and
 `checks.original_pencil_S_orthogonality`.
