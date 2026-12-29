@@ -9,6 +9,7 @@ import sys
 import numpy as np
 import pytest
 import torch
+import yaml
 
 from examples.nextham_smoke import synthetic_graph
 from hamgnn.models.nextham.prediction_io import read_prediction
@@ -17,19 +18,21 @@ from test_nextham_inference_io import FRAME
 
 
 # Install this before Python imports the CLI. Guard failed opens as well as
-# successful reads and metadata probes on the removed synthetic input directory.
+# successful reads and metadata probes on the training and sealed directories.
 _GUARD = """
 import os, sys
 import torch
 from hamgnn.models.nextham.training_data import TrainingData
 from hamgnn.models.overlap_reference import OverlapReference
 
+blocked = tuple(os.environ["FORBIDDEN"].split(os.pathsep))
+
 def forbidden(*args, **kwargs):
     raise AssertionError("training operation in inference")
 
 def guard(path):
     if isinstance(path, (str, bytes, os.PathLike)):
-        if os.path.abspath(os.fsdecode(path)).startswith(os.environ["FORBIDDEN"]):
+        if os.path.abspath(os.fsdecode(path)).startswith(blocked):
             forbidden()
 
 def watch(event, args):
@@ -57,12 +60,71 @@ def cli(tmp_path, command, *args, guard=None, success=True):
     if guard:
         (tmp_path / "sitecustomize.py").write_text(_GUARD, encoding="utf-8")
         env.update(FORBIDDEN=guard, PYTHONPATH=os.pathsep.join([str(tmp_path), str(root)]))
-    proc = subprocess.run([sys.executable, "-m", f"examples.nextham_{command}", *map(str, args)],
+    module = "hamgnn.main" if command == "main" else f"examples.nextham_{command}"
+    proc = subprocess.run([sys.executable, "-m", module, *map(str, args)],
                           cwd=tmp_path, env=env, capture_output=True, text=True, timeout=240)
     if guard:
         assert "training access guarded" in proc.stderr
     assert (proc.returncode == 0) == success, proc.stderr
     return proc
+
+
+def test_standard_yaml_forward_and_isolation(run, tmp_path):
+    from test_nextham_inference_a14 import save_rows
+    from test_nextham_inference_evidence import inputs
+
+    checkpoint, original, expected, coefficient, standalone = run
+    row, _ = inputs(tmp_path)
+    sealed = tmp_path / "sealed"
+    sealed.mkdir()
+    (tmp_path / row["labels"]).rename(sealed / "labels.npz")
+    row["labels"] = "sealed/labels.npz"
+    other = dict(row, frame_id="unused", graph="sealed/test.npz", moments="sealed/test.npy")
+    pin = save_rows(tmp_path / "inputs.jsonl", [other, row])
+    (tmp_path / "frame.json").write_text(json.dumps(FRAME))
+    example = Path(__file__).resolve().parents[1] / "examples/nextham_predict.yaml"
+    config = yaml.safe_load(example.read_text())
+    config["setup"]["checkpoint_path"] = str(checkpoint)
+    config["prediction"]["input_map_sha256"] = pin
+    config["dataset_params"] = dict(graph_data_path="sealed/test.npz", split_file="sealed/split.npz")
+    (tmp_path / "config.yaml").write_text(yaml.safe_dump(config))
+    result = cli(tmp_path, "main", "--config", "config.yaml", guard=os.pathsep.join([original, str(sealed)]))
+    assert "inputs.jsonl" not in result.stdout and "sealed/test.npz" not in result.stdout
+
+    prediction = read_prediction(tmp_path / "predictions/f0.json", frame=FRAME)
+    direct = standalone.predict(geometry(), signed_moments=MOMENTS)
+    torch.testing.assert_close(prediction.h, expected)
+    torch.testing.assert_close(prediction.h, direct)
+    assert prediction.metadata["coefficient_ev"] == coefficient
+    assert prediction.metadata["input_evidence"]["input_map_sha256"] == pin
+    assert prediction.metadata["checkpoint_id"] == standalone.provenance["checkpoint_id"]
+    assert prediction.metadata["execution"] == standalone.provenance["execution"]
+
+
+def test_standard_yaml_preflight(tmp_path, monkeypatch):
+    from hamgnn import main
+
+    monkeypatch.setattr(main, "prepare_dataset", lambda *_: pytest.fail("opened legacy dataset"))
+    path = tmp_path / "config.yaml"
+    path.write_text("setup: {GNN_Net: NextHAM, stage: predict}\n")
+    config = main.load_config(str(path))
+    frame = tmp_path / "frame.json"
+    frame.write_text(json.dumps(dict(FRAME, split="test")))
+    private = tmp_path / "map.jsonl"
+    config.prediction = dict(frame=str(frame), input_map=str(private), input_map_sha256="0" * 64)
+    with pytest.raises(ValueError, match="sealed test"):
+        main.train_and_evaluate(config)
+    frame.write_text(json.dumps(FRAME))
+    private.write_text("{}\n")
+    with pytest.raises(ValueError, match="pinned SHA-256 mismatch"):
+        main.train_and_evaluate(config)
+    config.setup.num_gpus = 2
+    with pytest.raises(ValueError, match="one GPU"):
+        main.build_hamgnn_model(config)
+    for stage in ("fit", "test"):
+        config.setup.stage = stage
+        with pytest.raises(ValueError, match="stage=predict"):
+            main.train_and_evaluate(config)
 
 
 def test_isolated_predict_and_score_cli(run, tmp_path):

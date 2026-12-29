@@ -100,6 +100,38 @@ PY
 For CUDA use `--device cuda` on the predictor within a GPU allocation. Keep the
 same device and JIT setting for comparisons. The independent scorer runs on CPU.
 
+## Predict one registered frame with the standard YAML entry point
+
+Copy [nextham_predict.yaml](nextham_predict.yaml) and set the v2 checkpoint,
+public `nhg-frame-v1` JSON, private input map and its independent SHA-256
+as described under [pinned operation](#choose-the-evidence-level). The
+unverified demo above does not supply this registration. Resolve YAML paths
+from the working directory and graph and moment paths from the map directory.
+Use a separate output directory per checkpoint.
+
+```bash
+HamGNN2.0 --config nextham_predict.yaml
+# Equivalent from the checkout: python -m hamgnn.main --config nextham_predict.yaml
+```
+
+With `setup.GNN_Net: NextHAM` and `setup.stage: predict`,
+`build_hamgnn_model(config)` returns the same v2 predictor used by the
+standalone CLI. The checkpoint determines the architecture, precision, basis,
+periodic exchange and reference coefficient. Generic representation, output
+and precision defaults do not override it. For one GPU set `accelerator: gpu`
+and `num_gpus: 1` or a single visible index such as `num_gpus: [0]`.
+The entry writes `<frame_id>.json` and `<frame_id>.npz` in `prediction.output_dir`
+without replacing existing files. The pair contains physical H in the graph
+unit and the registered evidence. Pass that directory to the separate scoring
+CLI with `--predictions`.
+
+Keep each trusted geometry-only NPZ physically separate from labels and
+sealed test data. Loading an object archive decodes its contents. The entry
+rejects test requests before looking up inputs, bypasses dataset splits and
+Lightning, and never opens the map's label files. Fit, test and Lightning
+checkpoint loading/resume are unsupported for this entry. Use the standalone
+CLI for multi-frame requests or the separately authorized A14 roster.
+
 ## Checkpoint and graph contract
 
 ```python

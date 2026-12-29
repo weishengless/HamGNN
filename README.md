@@ -892,7 +892,9 @@ For a model trained with Néel order, pass its signed moments in atom order
 The [OpenMX example](examples/nextham.md) uses the same periodic collinear
 readout with an H0-conditioned equivariant Transformer. Run
 `python -m examples.nextham_smoke --steps 2` from a checkout to train on a
-synthetic Cr–I graph. This Python API leaves the YAML entry point unchanged.
+synthetic Cr–I graph. To predict one registered structure from a v2 checkpoint,
+use [the standard YAML entry point](examples/nextham_inference.md#predict-one-registered-frame-with-the-standard-yaml-entry-point)
+with `setup.GNN_Net: NextHAM` and `setup.stage: predict`.
 
 ### representation_nets.HamGNN_pre (Representation Network Parameters)
 | Parameter | Type | Description | Default/Recommended Value |
