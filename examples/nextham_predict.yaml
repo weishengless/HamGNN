@@ -1,0 +1,15 @@
+# HamGNN2.0 --config examples/nextham_predict.yaml
+# Use a trusted v2 checkpoint and one registered development frame.
+setup:
+  GNN_Net: NextHAM
+  stage: predict
+  property: hamiltonian
+  checkpoint_path: model.pt
+  accelerator: cpu
+  num_gpus: 0
+
+prediction:
+  frame: frame.json
+  input_map: inputs.jsonl
+  input_map_sha256: "replace-with-the-independent-registration-digest"
+  output_dir: predictions

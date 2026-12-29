@@ -180,6 +180,28 @@ def prepare_dataset(config):
     return graph_dataset
 
 
+def _is_nextham_prediction(setup):
+    if setup.GNN_Net.lower() != "nextham":
+        if getattr(setup, "stage", None) == "predict":
+            raise ValueError("setup.stage=predict requires setup.GNN_Net=NextHAM")
+        return False
+    if setup.stage != "predict" or setup.property.lower() != "hamiltonian":
+        raise ValueError("NextHAM requires setup.stage=predict and property=hamiltonian")
+    if setup.resume or setup.load_from_checkpoint:
+        raise ValueError("NextHAM uses a v2 checkpoint_path without Lightning resume or load_from_checkpoint")
+    return True
+
+
+def _nextham_device(setup):
+    accelerator = getattr(setup, "accelerator", None)
+    gpus = _normalize_num_gpus(setup.num_gpus)
+    if accelerator == "cpu" or (accelerator is None and gpus is None):
+        return "cpu"
+    if accelerator not in (None, "gpu") or _count_requested_gpus(gpus) != 1:
+        raise ValueError("NextHAM prediction requires CPU or one GPU")
+    return "cuda" if isinstance(gpus, int) else f"cuda:{gpus[0]}"
+
+
 def build_hamgnn_model(config):
     """
     Build the HamGNN model components based on configuration.
@@ -198,6 +220,8 @@ def build_hamgnn_model(config):
     
     Returns
     -------
+    NextHAMPredictor
+        A checkpoint-backed physical Hamiltonian predictor for NextHAM.
     tuple
         A tuple containing:
         - graph_representation: The GNN representation module
@@ -209,6 +233,11 @@ def build_hamgnn_model(config):
     SystemExit
         If an unsupported network type or property is specified.
     """
+    if _is_nextham_prediction(config.setup):
+        from .models.nextham.inference import load_nextham_checkpoint
+
+        return load_nextham_checkpoint(config.setup.checkpoint_path, device=_nextham_device(config.setup))
+
     print("Building model")
     
     # Set radius type for Hamiltonian calculation
@@ -485,6 +514,29 @@ def test_model(trainer, model, data_module):
     print("Testing completed.")
 
 
+def _predict_nextham(config):
+    """Run one registered frame without opening a training dataset or a split file."""
+    from pathlib import Path
+    from .models.nextham.input_evidence import load_input_map
+    from .models.nextham.prediction_io import write_prediction
+    from .models.nextham.records import frame_fields, strict_json
+
+    request = config.prediction
+    row = strict_json(Path(request.frame).read_text(encoding="utf-8"))
+    frame = dict(frame_fields(row), schema="nhg-frame-v1")
+    if row.keys() - frame.keys():
+        raise ValueError("keep private locators separate from the public frame request")
+    files = load_input_map(request.input_map, map_sha256=request.input_map_sha256, frames=[frame])
+    predictor = build_hamgnn_model(config)
+    packet = files[frame["frame_id"]].load_inputs(frame)
+    h = predictor.predict(packet.graph, signed_moments=packet.moments, frame=frame, inputs=packet)
+    directory = Path(request.output_dir)
+    directory.mkdir(parents=True, exist_ok=True)
+    output = directory / (frame["frame_id"] + ".json")
+    write_prediction(output, packet.graph, h, frame=frame, provenance=predictor.provenance, inputs=packet)
+    print(f"Predicted physical H for {frame['frame_id']}")
+
+
 def train_and_evaluate(config):
     """
     Train and evaluate the HamGNN model based on configuration.
@@ -503,6 +555,9 @@ def train_and_evaluate(config):
         - losses_metrics: Loss functions and metrics
         - profiler_params: Profiling and logging parameters
     """
+    if _is_nextham_prediction(config.setup):
+        return _predict_nextham(config)
+
     # Prepare dataset
     data_module = prepare_dataset(config)
     
@@ -613,8 +668,8 @@ def HamGNN():
     hostname = socket.getfqdn(socket.gethostname())
     config.setup.hostname = hostname
     
-    # Print configuration information on master process
-    if _is_primary_process():
+    # Keep private prediction locators and unused training defaults out of the log.
+    if _is_primary_process() and config.setup.GNN_Net.lower() != "nextham":
         pprint.pprint(config)
     
     # Ignore warnings if specified  

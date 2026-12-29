@@ -4,7 +4,8 @@ This experimental Python API replaces the representation in
 [the external-graph collinear model](../README.md#smooth-collinear-blocks-on-external-graphs-python-api).
 It keeps the existing OpenMX packer, orbital masks, PAO edge selection,
 exchange implementation, Hermitian projection and optional overlap reference.
-The standard YAML model and its checkpoints are unchanged.
+For single-structure inference from a v2 checkpoint, see the
+[standard YAML entry point](nextham_inference.md#predict-one-registered-frame-with-the-standard-yaml-entry-point).
 
 For held-out evaluation, checkpointing and optional reciprocal-space
 supervision, see [the single-device training example](nextham_training.md).
